@@ -1,149 +1,400 @@
-CREATE PROCEDURE [class].[balanceByFundNPO](
-                                                               @startDate date 
-                                                                       ,@endDate date 
-                                                              ,@fundOwner varchar(150)
-) as
-BEGIN TRY
----------------------------------------------------------------
---ОПС Баланс по фондам
---за период @startDate and @endDate
----------------------------------------------------------------
-     set nocount on;
-     if @fundOwner = '' set @fundOwner = nullif('','');
-     
-     declare @date date =@endDate;
-     declare @startDateYear date = cast(concat('',year(@startDate),'-12-31') as date);
-     declare @dateTo date;
+-- DROP FUNCTION actuary.get_balance_by_fundsource_npo(text, date, date);
 
-     if object_id('tempdb..#listSharer') is not null drop table #listSharer;
-     select distinct [sharer].[ID_SHARER]
-                                  ,year([effective].[VALUE_DATE]) as [yearEffective]
-                                  ,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
-                                  ,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
-                                  ,concat('',[status].[ORDER_STATUS],'. ',[status].[NAME_STATUS]) as [NAME_STATUS]
-                                  ,[classSharer].[VALUE]  as [classSharer] --страховой, инвестиционный
-                                  ,[indexScheme].[npo_index_sheme] as [SCHEME_CONTRACT]
-                                  ,[sharer].[portfolioInvest]
-                                  ,case when [pensionAccum].[ID_SHARER] is not null and [sharer].[ACCOUNT_TYPE] = N'ИПС' then 'BBA' else 'VFA' end as [accountModel]
-                                 ,[contract].[fund]  as [fundOwner]
-      into #listSharer                            
-      from [project_xbrl].[npo].[registrSharerDate] (@endDate) as [sharer] 
-                     join [project_xbrl].[npo].[registrContract] () as [contract] on [contract].[ID_CONTRACT] = [sharer].[ID_CONTRACT] 
-                                                      and [contract].[fund] = coalesce(@fundOwner,[contract].[fund])
-                     join [project_xbrl].[npo].[statusSharerDate](@endDate)  as [status] on [status].[ID_SHARER] = [sharer].[ID_SHARER]
+/*
+ * НПО: баланс по пенсионным счетам ФЛ и ЮЛ.
+ * ФЛ: s.individual_id is not null, баланс по account.owner_sharer_id.
+ * ЮЛ: s.individual_id is null, баланс по account.owner_contract_id.
+ * Отбор по фонду: contract.fund_id; fundowner: contract.sign_fund_id,
+ * как фильтр и поле FUND в приложенной get_af_npo_fl_ul.
+ *
+ * Отбор по остаткам/статусам/любым проводкам — по актуальному АФ НПО.
+ * В отличие от MS SQL, наличие проводки достаточно даже при нулевой сумме
+ * движений и отсутствии статуса. Коды статусов взяты из АФ НПО.
+ * Отдельный расчет обязательств balanceDateSPS не воспроизводится:
+ * источники остатков взяты из PostgreSQL АФ НПО (участник / договор).
+ *
+ * Даты годовых срезов и атрибуты на конец периода — по balanceByFundNPO.
+ * accountModel — только contract_models_history, по согласованному правилу.
+ * Транзакции и баланс загружаются из постоянных таблиц по одному разу.
+ */
+CREATE OR REPLACE FUNCTION actuary.get_balance_by_fundsource_npo(p_name_in_pfr text, p_start_date date, p_end_date date)
+ RETURNS TABLE(yeartransaction integer, yeareffective integer, account_type text, sharer_type text, fundowner text, countaccount integer, value numeric, class_sharer text, scheme_contract text, portfolioinvest text, accountmodel text)
+ LANGUAGE plpgsql
+AS $function$
+	declare
+		v_end_exclusive date;
+		v_name_in_pfr text;
+		v_duplicate_id integer;
+	begin
+		if p_start_date is null or p_end_date is null then
+			raise exception 'Inputs dates is NULL';
+		end if;
 
-                    left join [DWH].[npf].[npo_pension_scheme]  as [scheme] on [sharer].[ID_SCHEME] = [scheme].[npo_pension_scheme_id]
-                    left join [DWH].[npf].[npo_scheme] as [indexScheme] on [scheme].[npo_scheme_id] = [indexScheme].[npo_scheme_id]
+		if p_start_date > p_end_date then
+			raise exception 'Дата начала периода больше даты окончания';
+		end if;
 
-                     left join [project_xbrl].[npo].[statusSharerEffective] () as [effective] on [sharer].[ID_SHARER] = [effective].[ID_SHARER]
-                     left join [project_xbrl].[npo].[classSharerDate] (@endDate) as [classSharer] on [classSharer].[ID_SHARER] = [sharer].[ID_SHARER]  
-                     left join [project_xbrl].[npo].[registrPensionDate] (@endDate) as [pensionAccum] on [pensionAccum].[ID_SHARER] = [sharer].[ID_SHARER] and [pensionAccum].[PENSION_TYPE] = N'пожизненно'
-                                           
-                     ---------------------------------for WHERE--------------------------------------------
-                      left join [project_xbrl].[npo].[balanceDate](dateAdd(day,-1,@startDate)) as [balanceStart] on [balanceStart].[ID_SHARER] = [sharer].[ID_SHARER]
-                      left join [project_xbrl].[npo].[balanceDate](@endDate) as [balanceEnd] on [balanceEnd].[ID_SHARER] = [sharer].[ID_SHARER]
-                      
-                     -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-                      -- СПС ОбязательстваНаНачалоПериода
-                      left join [project_xbrl].[npo].[balanceDateSPS](@startDate) as [balanceStartSPS] on [balanceStartSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
-                      -- СПС ОбязательстваНаКонецПериода
-                      left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@endDate)) as [balanceEndSPS] on [balanceEndSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
-                      --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------                
+		v_end_exclusive := p_end_date + 1;
+		v_name_in_pfr := nullif(p_name_in_pfr, '');
 
-                      left join [project_xbrl].[npo].[transactionInpayment] (@startDate,@endDate) as [transactionInpayment] on [transactionInpayment].[ID_SHARER] = [sharer].[ID_SHARER]
-                      left join [project_xbrl].[npo].[transactionIncome] (@startDate,@endDate) as [transactionIncome]       on [transactionIncome].[ID_SHARER] = [sharer].[ID_SHARER]
+		-- Повторный вызов в одной транзакции.
+		drop table if exists pg_temp.t_scope_fundsource_npo;
+		drop table if exists pg_temp.t_owners_fundsource_npo;
+		drop table if exists pg_temp.t_accounts_fundsource_npo;
+		drop table if exists pg_temp.t_tx_fundsource_npo;
+		drop table if exists pg_temp.t_balance_fundsource_npo;
+		drop table if exists pg_temp.t_dates_fundsource_npo;
+		drop table if exists pg_temp.t_balance_dates_fundsource_npo;
+		drop table if exists pg_temp.t_base_fundsource_npo;
+		drop table if exists pg_temp.t_scheme_fundsource_npo;
 
-                      left join [project_xbrl].[npo].[transactionPension] (@startDate,@endDate) as [transactionPension]      on [transactionPension].[ID_SHARER] = [sharer].[ID_SHARER]
-                      left join [project_xbrl].[npo].[transactionTransfer] (@startDate,@endDate) as [transactionTransfer]     on [transactionTransfer].[ID_SHARER] = [sharer].[ID_SHARER]
-                      left join [project_xbrl].[npo].[transactionAssignee] (@startDate,@endDate) as [transactionAssignee]     on [transactionAssignee].[ID_SHARER] = [sharer].[ID_SHARER]
+		-- Область загрузки. Отбор по остаткам, движениям и статусам будет ниже.
+		create temp table t_scope_fundsource_npo on commit drop as
+		select
+			s.id as sharer_id,
+			c.id as contract_id,
+			s.individual_id is null as is_ul,
+			case
+				when s.individual_id is null then c.id
+				else s.id
+			end as owner_id,
+			case
+				when sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS') then 'СПС'
+				when sp.sharer_type in ('KIPS', 'IPS_P', 'IPS') then 'ИПС'
+			end::text as account_type,
+			case
+				when s.individual_id is null then 'ЮЛ'
+				else 'ФЛ'
+			end::text as sharer_type,
+			f_sign.name_in_pfr::text as fundowner
+		from ourpension.sharer s
+		join ourpension.contract c on c.id = s.contract_id
+		join ourpension.sharer_params sp on sp.sharer_id = s.id
+			and sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS', 'KIPS', 'IPS_P', 'IPS')
+		left join ourpension.fund f on f.id = c.fund_id
+		left join ourpension.fund f_sign on f_sign.id = c.sign_fund_id
+		where c.service_type = 'NPO'
+			and (s.created is null or s.created < v_end_exclusive)
+			and (v_name_in_pfr is null or f.name_in_pfr = v_name_in_pfr);
 
-                      left join [project_xbrl].[npo].[transactionMergeAccount] (@startDate,@endDate) as [transactionMergeAccount]   on [transactionMergeAccount].[ID_SHARER] = [sharer].[ID_SHARER]
-                      left join [project_xbrl].[npo].[transactionOtherTransfer](@startDate,@endDate) as [transactionOtherTransfer] on [transactionOtherTransfer].[ID_SHARER] = [sharer].[ID_SHARER]
-                                           
-          where [sharer].[ACCOUNT_TYPE] in ( N'ИПС', N'СПС' )
-                                  and not (
-                                                   coalesce([balanceStartSPS].[VALUE],[balanceStart].[VALUE],0) = 0                                             
-                                            and coalesce([balanceEndSPS].[VALUE],[balanceEnd].[VALUE],0) = 0  
-                                            and coalesce([transactionInpayment].[VALUE],0) = 0
-                                            and coalesce([transactionIncome].[VALUE],0) = 0
-                                            and coalesce([transactionPension].[VALUE],0) = 0
-                                            and coalesce([transactionTransfer].[VALUE],0) = 0
-                                            and coalesce([transactionAssignee].[VALUE],0) = 0
-                                            and coalesce([transactionMergeAccount].[VALUE],0) = 0
-                                            and coalesce([transactionOtherTransfer].[VALUE],0) = 0
+		create unique index on t_scope_fundsource_npo (sharer_id);
+		analyze pg_temp.t_scope_fundsource_npo;
 
-                                            and [sharer].[ID_SHARER] not in (
-                                                                              select [statusSharer].[ID_SHARER] 
-                                                                              from  [project_xbrl].[npo].[statusSharerDate](@startDate) as [statusSharer] 
-                                                                              where [statusSharer].[NAME_STATUS] in ( N'Открыт',N'Действует',N'ПериодВыплат',N'ПодготовкаКЗакрытию')
-                                                                              union all
-                                                                              select [statusSharer].[ID_SHARER]
-                                                                              from [project_xbrl].[npo].[statusSharer]() as [statusSharer] 
-                                                                             where [statusSharer].[VALUE_DATE] between @startDate and @endDate
-                                                                                          and  [statusSharer].[NAME_STATUS] =  N'Открыт'
-                                                                           )        
-                                                                           
-                     )  option(recompile);
-                                                                     
-     create index  [IDX_listSharer] on  #listSharer  ([ID_SHARER]);    
-    ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-     if object_id('tempdb..#balanceYear') is not null drop table #balanceYear;
-  
-     select year(@date) as [yearTransaction]
-     ,coalesce([balanceSPS].[VALUE],[balance].[VALUE],0) as [VALUE]
-     ,[balance].[ID_SHARER]
-     into #balanceYear
-     from #listSharer as [listSharer] 
-             left join [project_xbrl].[npo].[balanceDate] (@date) as [balance]  on [balance].[ID_SHARER] = [listSharer].[ID_SHARER] 
-              -- СПС Обязательства
-             left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@date)) as [balanceSPS] on [balanceSPS].[ID_SHARER] = [listSharer].[ID_SHARER] and [listSharer].[ACCOUNT_TYPE] = N'СПС'
-    -- where not ( [balanceSPS].[VALUE] is null and [balance].[VALUE] is null )
-     option(recompile);
-     
-      set @dateTo = @date;
-      set @date = dateAdd(Year,-1,@date);
-      while @date >= @startDateYear -- 31 12
-      begin
-             insert into #balanceYear 
-                               select year(@date) as [yearTransaction]
-                               ,coalesce([balanceSPS].[VALUE],[balance].[VALUE],0) as [VALUE]
-                               ,[balance].[ID_SHARER]
-                               from #listSharer as [listSharer] 
-                                       left join [project_xbrl].[npo].[balanceDate] (@date) as [balance] on [balance].[ID_SHARER] = [listSharer].[ID_SHARER] 
-                                        -- СПС Обязательства
-                                       left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@date)) as [balanceSPS] on [balanceSPS].[ID_SHARER] = [listSharer].[ID_SHARER] and [listSharer].[ACCOUNT_TYPE] = N'СПС'
-                              -- where not ( [balanceSPS].[VALUE] is null and [balance].[VALUE] is null )
-                               option(recompile);
-       
-           set @dateTo = @date;
-           set @date = dateAdd(Year,-1,@date);
-      end;
+		if not exists (select 1 from pg_temp.t_scope_fundsource_npo) then
+			return;
+		end if;
 
-       select [balance].[yearTransaction],[listSharer].[yearEffective]
-            ,[listSharer].[ACCOUNT_TYPE],[listSharer].[SHARER_TYPE]
-            ,[listSharer].[fundOwner]
-            ,count(distinct [balance].[ID_SHARER]) as [countAccount]
-            ,sum([balance].[VALUE]) as [VALUE]
-            ,[listSharer].[classSharer] 
-            ,[listSharer].[SCHEME_CONTRACT]
-            ,[listSharer].[portfolioInvest]
-            ,[listSharer].[accountModel]
-       from #listSharer as [listSharer] 
-              left join #balanceYear as [balance] on [balance].[ID_SHARER] = [listSharer].[ID_SHARER]
-       group by [balance].[yearTransaction],[listSharer].[yearEffective],[listSharer].[fundOwner],[listSharer].[ACCOUNT_TYPE],[listSharer].[SHARER_TYPE]
-                ,[listSharer].[classSharer] ,[listSharer].[SCHEME_CONTRACT] ,[listSharer].[portfolioInvest] ,[listSharer].[accountModel]
-       option(recompile);
+		-- Баланс договора ЮЛ загружается один раз, независимо от числа участников.
+		create temp table t_owners_fundsource_npo on commit drop as
+		select distinct fs.is_ul, fs.owner_id
+		from pg_temp.t_scope_fundsource_npo fs;
 
--------------
-END TRY
--------------
-BEGIN CATCH  
-    select  
-         ERROR_NUMBER() AS ErrorNumber  
-        ,ERROR_SEVERITY() AS ErrorSeverity  
-        ,ERROR_STATE() AS ErrorState  
-        ,ERROR_PROCEDURE() AS ErrorProcedure  
-        ,ERROR_LINE() AS ErrorLine  
-        ,ERROR_MESSAGE() AS ErrorMessage;  
-END CATCH;
-GO
+		create unique index on t_owners_fundsource_npo (is_ul, owner_id);
+		analyze pg_temp.t_owners_fundsource_npo;
+
+		create temp table t_accounts_fundsource_npo on commit drop as
+		select a.id as account_id, own.is_ul, own.owner_id
+		from pg_temp.t_owners_fundsource_npo own
+		join back_office.account a on a.owner_sharer_id = own.owner_id
+		where not own.is_ul
+
+		union all
+
+		select a.id as account_id, own.is_ul, own.owner_id
+		from pg_temp.t_owners_fundsource_npo own
+		join back_office.account a on a.owner_contract_id = own.owner_id
+		where own.is_ul;
+
+		-- Один бухгалтерский счет должен соответствовать одному владельцу баланса.
+		create unique index on t_accounts_fundsource_npo (account_id);
+		analyze pg_temp.t_accounts_fundsource_npo;
+
+		-- Единственное чтение transaction. Для отбора нужна любая проводка
+		-- за период по кредитовой ИЛИ дебетовой стороне, как в актуальном АФ.
+		create temp table t_tx_fundsource_npo on commit drop as
+		select
+			t.id as transaction_id,
+			t.effective_date,
+			ca.is_ul as credit_is_ul,
+			ca.owner_id as credit_owner_id,
+			da.is_ul as debit_is_ul,
+			da.owner_id as debit_owner_id
+		from back_office.transaction t
+		left join pg_temp.t_accounts_fundsource_npo ca on ca.account_id = t.credit_account_id
+		left join pg_temp.t_accounts_fundsource_npo da on da.account_id = t.debit_account_id
+		where t.effective_date >= p_start_date
+			and t.effective_date < v_end_exclusive
+			and (ca.account_id is not null or da.account_id is not null);
+
+		create index on t_tx_fundsource_npo (credit_is_ul, credit_owner_id)
+			where credit_owner_id is not null;
+		create index on t_tx_fundsource_npo (debit_is_ul, debit_owner_id)
+			where debit_owner_id is not null;
+		analyze pg_temp.t_tx_fundsource_npo;
+
+		-- Единственное чтение balance. Сохраняем интервалы разных счетов,
+		-- затем суммируем ВСЕ интервалы, покрывающие дату нужного среза.
+		-- В back_office.balance обе границы включительны, как в исходном АФ.
+		create temp table t_balance_fundsource_npo on commit drop as
+		select
+			a.is_ul,
+			a.owner_id,
+			b.start_date,
+			b.end_date,
+			sum(b.total_credit - b.total_debit)::numeric as balance_value
+		from back_office.balance b
+		join pg_temp.t_accounts_fundsource_npo a on a.account_id = b.account_id
+		where b.start_date <= p_end_date
+			and b.end_date >= p_start_date - 1
+		group by a.is_ul, a.owner_id, b.start_date, b.end_date;
+
+		create index on t_balance_fundsource_npo (is_ul, owner_id, start_date, end_date);
+		analyze pg_temp.t_balance_fundsource_npo;
+
+		-- Точное правило цикла MS SQL: конец периода, затем минус один год
+		-- от предыдущей даты, пока дата >= 31 декабря года начала периода.
+		-- Это не подмена всех промежуточных дат на 31 декабря.
+		create temp table t_dates_fundsource_npo on commit drop as
+		with recursive report_dates as (
+			select p_end_date as balance_date
+
+			union all
+
+			select (rd.balance_date - interval '1 year')::date
+			from report_dates rd
+			where (rd.balance_date - interval '1 year')::date
+				>= make_date(extract(year from p_start_date)::integer, 12, 31)
+		)
+		select rd.balance_date, extract(year from rd.balance_date)::integer as yeartransaction
+		from report_dates rd;
+
+		create unique index on t_dates_fundsource_npo (balance_date);
+		analyze pg_temp.t_dates_fundsource_npo;
+
+		-- Срезы для годового результата и остаток перед началом периода.
+		create temp table t_balance_dates_fundsource_npo on commit drop as
+		with balance_dates as (
+			select rd.balance_date
+			from pg_temp.t_dates_fundsource_npo rd
+
+			union
+
+			select p_start_date - 1
+		)
+		select
+			b.is_ul,
+			b.owner_id,
+			d.balance_date,
+			sum(b.balance_value)::numeric as balance_value
+		from pg_temp.t_balance_fundsource_npo b
+		join balance_dates d on d.balance_date between b.start_date and b.end_date
+		group by b.is_ul, b.owner_id, d.balance_date;
+
+		create unique index on t_balance_dates_fundsource_npo (is_ul, owner_id, balance_date);
+		analyze pg_temp.t_balance_dates_fundsource_npo;
+
+		create temp table t_base_fundsource_npo on commit drop as
+		select fs.*
+		from pg_temp.t_scope_fundsource_npo fs
+		left join pg_temp.t_balance_dates_fundsource_npo bs
+			on bs.is_ul = fs.is_ul and bs.owner_id = fs.owner_id
+			and bs.balance_date = p_start_date - 1
+		left join pg_temp.t_balance_dates_fundsource_npo be
+			on be.is_ul = fs.is_ul and be.owner_id = fs.owner_id
+			and be.balance_date = p_end_date
+		left join lateral (
+			select ssh.code
+			from ourpension.sharer_statuses_history ssh
+			where ssh.sharer_id = fs.sharer_id
+				and ssh.status_date < p_start_date + 1
+			order by ssh.status_date desc, ssh.id desc
+			limit 1
+		) status_at_start on true
+		where coalesce(bs.balance_value, 0) <> 0
+			or coalesce(be.balance_value, 0) <> 0
+			or exists (
+				select 1
+				from pg_temp.t_tx_fundsource_npo tx
+				where tx.credit_is_ul = fs.is_ul and tx.credit_owner_id = fs.owner_id
+			)
+			or exists (
+				select 1
+				from pg_temp.t_tx_fundsource_npo tx
+				where tx.debit_is_ul = fs.is_ul and tx.debit_owner_id = fs.owner_id
+			)
+			or status_at_start.code in ('FA0', 'GA0', 'HA0')
+			or exists (
+				select 1
+				from ourpension.sharer_statuses_history ssh
+				where ssh.sharer_id = fs.sharer_id
+					and ssh.code in ('FA0', 'GA0')
+					and ssh.status_date >= p_start_date
+					and ssh.status_date < v_end_exclusive
+			);
+
+		create unique index on t_base_fundsource_npo (sharer_id);
+		analyze pg_temp.t_base_fundsource_npo;
+
+		if not exists (select 1 from pg_temp.t_base_fundsource_npo) then
+			return;
+		end if;
+
+		-- Один договорный баланс нельзя повторить на нескольких счетах ЮЛ.
+		-- Без правила распределения такой случай не решается LIMIT 1 / DISTINCT.
+		select sb.contract_id
+		into v_duplicate_id
+		from pg_temp.t_base_fundsource_npo sb
+		where sb.is_ul
+		group by sb.contract_id
+		having count(*) > 1
+		order by sb.contract_id
+		limit 1;
+
+		if found then
+			raise exception 'Для договора % отобрано несколько счетов ЮЛ; требуется правило отнесения договорного баланса к счету', v_duplicate_id;
+		end if;
+
+		-- Атрибуты берутся на конец периода, как registrSharerDate(@endDate).
+		-- ФЛ запрашиваем по sharer_ids, ЮЛ — по contract_ids. Один счет
+		-- не передаем одновременно через оба массива.
+		create temp table t_scheme_fundsource_npo on commit drop as
+		with request_sets as (
+			select
+				false as is_ul,
+				array_agg(sb.sharer_id order by sb.sharer_id)::integer[] as sharer_ids,
+				'{}'::integer[] as contract_ids
+			from pg_temp.t_base_fundsource_npo sb
+			where not sb.is_ul
+			having count(*) > 0
+
+			union all
+
+			select
+				true,
+				'{}'::integer[],
+				array_agg(distinct sb.contract_id order by sb.contract_id)::integer[]
+			from pg_temp.t_base_fundsource_npo sb
+			where sb.is_ul
+			having count(*) > 0
+		),
+		scheme_raw as materialized (
+			select
+				sb.sharer_id,
+				gps.scheme_contract_npo::text as scheme_contract,
+				gps.investment_portfolio_name::text as portfolioinvest
+			from request_sets req
+			cross join lateral actuary.get_pension_scheme_for_report(
+				req.sharer_ids, req.contract_ids, p_end_date, p_end_date, 'NPO'
+			) gps
+			join pg_temp.t_base_fundsource_npo sb
+				on sb.sharer_id = gps.sharer_id
+				and sb.contract_id = gps.contract_id
+				and sb.is_ul = req.is_ul
+		)
+		select distinct
+			sb.sharer_id,
+			coalesce(ps.scheme_contract, 'БУД_Схема 1')::text as scheme_contract,
+			coalesce(pis.portfolioinvest, ps.portfolioinvest)::text as portfolioinvest
+		from pg_temp.t_base_fundsource_npo sb
+		left join scheme_raw ps on ps.sharer_id = sb.sharer_id
+		left join lateral (
+			select his.name::text as portfolioinvest
+			from ourpension.invest_strategy_history_sharer ishs
+			join prod_line.hb_invest_strategy his on his.id = ishs.strategy_id
+			where ishs.sharer_id = sb.sharer_id
+				and ishs.begin_date < v_end_exclusive
+				and (ishs.end_date is null or ishs.end_date >= p_end_date)
+			order by ishs.begin_date desc, ishs.id desc
+			limit 1
+		) pis on true;
+
+		-- Одинаковые нужные атрибуты схлопнуты выше; разные значения для
+		-- одного счета требуют исправления источника, иначе сумма размножится.
+		select ps.sharer_id
+		into v_duplicate_id
+		from pg_temp.t_scheme_fundsource_npo ps
+		group by ps.sharer_id
+		having count(*) > 1
+		order by ps.sharer_id
+		limit 1;
+
+		if found then
+			raise exception 'После подстановки атрибутов получены разные схемы/портфели для sharer_id = % на дату %', v_duplicate_id, p_end_date;
+		end if;
+
+		create unique index on t_scheme_fundsource_npo (sharer_id);
+		analyze pg_temp.t_scheme_fundsource_npo;
+
+		return query
+			with attributes as materialized (
+				select
+					sb.sharer_id,
+					sb.is_ul,
+					sb.owner_id,
+					extract(year from eff.effective_date)::integer as yeareffective,
+					sb.account_type,
+					sb.sharer_type,
+					sb.fundowner,
+					case
+						when clsh.name = 'Инвестиционный' then 'инвестиционный'
+						else 'страховой'
+					end::text as class_sharer,
+					ps.scheme_contract,
+					ps.portfolioinvest,
+					ac.accountmodel
+				from pg_temp.t_base_fundsource_npo sb
+				left join pg_temp.t_scheme_fundsource_npo ps on ps.sharer_id = sb.sharer_id
+				left join lateral (
+					-- Источники EFFECTIVE_DATE из соответствующих веток АФ:
+					-- ФЛ — первый GA0/HA0; ЮЛ — первая запись истории (id = 1).
+					select min(ssh.status_date) as effective_date
+					from ourpension.sharer_statuses_history ssh
+					where ssh.sharer_id = sb.sharer_id
+						and ssh.status_date < v_end_exclusive
+						and (
+							(not sb.is_ul and ssh.code in ('GA0', 'HA0'))
+							or (sb.is_ul and ssh.id = 1)
+						)
+				) eff on true
+				left join lateral (
+					select cc.name
+					from ourpension.sharer_class_history sch
+					join ourpension.contract_classes cc on cc.id = sch.class_id
+					where sch.sharer_id = sb.sharer_id
+						and sch.begin_date < v_end_exclusive
+					order by sch.begin_date desc
+					limit 1
+				) clsh on true
+				left join lateral (
+					select vcm.label::text as accountmodel
+					from ourpension.contract_models_history cmh
+					join ourpension.voc_contract_models vcm on vcm.id = cmh.model_id
+					where cmh.contract_id = sb.contract_id
+						and cmh.start_date < v_end_exclusive
+					order by cmh.start_date desc
+					limit 1
+				) ac on true
+			)
+			select
+				rd.yeartransaction,
+				attr.yeareffective,
+				attr.account_type,
+				attr.sharer_type,
+				attr.fundowner,
+				count(distinct attr.sharer_id)::integer as countaccount,
+				sum(coalesce(bd.balance_value, 0))::numeric as value,
+				attr.class_sharer,
+				attr.scheme_contract,
+				attr.portfolioinvest,
+				attr.accountmodel
+			from attributes attr
+			cross join pg_temp.t_dates_fundsource_npo rd
+			left join pg_temp.t_balance_dates_fundsource_npo bd
+				on bd.is_ul = attr.is_ul and bd.owner_id = attr.owner_id
+				and bd.balance_date = rd.balance_date
+			group by
+				rd.yeartransaction, attr.yeareffective, attr.account_type,
+				attr.sharer_type, attr.fundowner, attr.class_sharer,
+				attr.scheme_contract, attr.portfolioinvest, attr.accountmodel;
+	end;
+$function$;
