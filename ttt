@@ -7,13 +7,30 @@ AS $function$
 	declare
 		v_started_at timestamptz;
 		v_rows bigint;
+		v_duplicate_owner integer;
+		v_duplicate_is_ul boolean;
+		v_duplicate_date date;
 
 	begin
 		if p_start_date is null or p_end_date is null then
 			raise exception 'Inputs dates is NULL';
 		end if;
 
+		if p_start_date > p_end_date then
+			raise exception 'Дата начала периода больше даты окончания';
+		end if;
+
+		drop table if exists pg_temp.tmp_gbbps_balance;
+		drop table if exists pg_temp.tmp_gbbps_product;
+		drop table if exists pg_temp.tmp_gbbps_owner;
+		drop table if exists pg_temp.tmp_gbbps_strategy;
+		drop table if exists pg_temp.tmp_gbbps_product_portfolio;
+		drop table if exists pg_temp.tmp_gbbps_attributes;
+
 		v_started_at := clock_timestamp();
+
+		-- Единственное чтение постоянной таблицы balance.
+		-- ФЛ: бухгалтерские счета участника. ЮЛ: бухгалтерские счета договора.
 		create temp table tmp_gbbps_balance on commit drop as
 		with fl_owners as (
 			select
@@ -25,8 +42,7 @@ AS $function$
 				and c.service_type = p_service_type
 		),
 		ul_contracts as (
-			select
-				c.id as contract_id
+			select c.id as contract_id
 			from ourpension.contract c
 			where c.service_type = p_service_type
 				and exists (
@@ -56,6 +72,9 @@ AS $function$
 
 		v_started_at := clock_timestamp();
 
+		-- SCHEME_CONTRACT = название действующего на день продукта.
+		-- При нескольких назначениях за день выбираем последнее.
+		-- end_date назначения продукта не включается в период действия.
 		create temp table tmp_gbbps_product on commit drop as
 		with history as (
 			select
@@ -66,8 +85,11 @@ AS $function$
 				h.pens_product_id as product_id,
 				h.id as event_id
 			from ourpension.sharer_product_history h
-			join (select distinct b.owner_sharer_id from pg_temp.tmp_gbbps_balance b
-					where b.owner_sharer_id is not null) o on o.owner_sharer_id = h.sharer_id
+			join (
+				select distinct b.owner_sharer_id
+				from pg_temp.tmp_gbbps_balance b
+				where b.owner_sharer_id is not null
+			) o on o.owner_sharer_id = h.sharer_id
 			where h.begin_date < p_end_date + 1
 
 			union all
@@ -80,8 +102,11 @@ AS $function$
 				h.pens_product_id,
 				h.id
 			from ourpension.contract_product_history h
-			join (select distinct b.owner_contract_id from pg_temp.tmp_gbbps_balance b
-					where b.owner_contract_id is not null) o on o.owner_contract_id = h.contract_id
+			join (
+				select distinct b.owner_contract_id
+				from pg_temp.tmp_gbbps_balance b
+				where b.owner_contract_id is not null
+			) o on o.owner_contract_id = h.contract_id
 			where h.begin_date < p_end_date + 1
 		),
 		last_in_day as (
@@ -105,6 +130,7 @@ AS $function$
 			h.owner_id,
 			greatest(h.dt, p_start_date) as dt_from,
 			least(h.next_dt, h.end_date::date, p_end_date + 1) as dt_until,
+			h.product_id,
 			pp.name::text as product_name
 		from periods h
 		left join prod_line.pens_product pp on pp.id = h.product_id
@@ -113,6 +139,199 @@ AS $function$
 		create index on tmp_gbbps_product (is_ul, owner_id, dt_from);
 		analyze pg_temp.tmp_gbbps_product;
 		raise notice 'История продуктов: %', clock_timestamp() - v_started_at;
+
+		v_started_at := clock_timestamp();
+
+		-- Договор ЮЛ сопоставляется только со счетом ЮЛ, без участников-ФЛ.
+		-- Для остальных service_type сохраняем прежние NULL в трех атрибутах.
+		create temp table tmp_gbbps_owner on commit drop as
+		with owners as (
+			select distinct x.is_ul, x.owner_id
+			from pg_temp.tmp_gbbps_balance b
+			cross join lateral (values
+				(false, b.owner_sharer_id), (true, b.owner_contract_id)
+			) x(is_ul, owner_id)
+			where x.owner_id is not null
+		)
+		select distinct
+			o.is_ul,
+			o.owner_id,
+			s.id as sharer_id,
+			case
+				when sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS') then 'СПС'
+				when sp.sharer_type in ('KIPS', 'IPS_P', 'IPS') then 'ИПС'
+			end::text as account_type,
+			case
+				when p_service_type = 'NPO' then
+					case when o.is_ul then 'ЮЛ' else 'ФЛ' end
+			end::text as sharer_type
+		from owners o
+		left join ourpension.sharer s
+			on p_service_type = 'NPO'
+			and (
+				(not o.is_ul and s.id = o.owner_id)
+				or (o.is_ul and s.contract_id = o.owner_id and s.individual_id is null)
+			)
+		left join ourpension.sharer_params sp on sp.sharer_id = s.id;
+
+		select o.owner_id, o.is_ul
+		into v_duplicate_owner, v_duplicate_is_ul
+		from pg_temp.tmp_gbbps_owner o
+		group by o.is_ul, o.owner_id
+		having count(*) > 1
+		order by o.is_ul, o.owner_id
+		limit 1;
+
+		if found then
+			raise exception 'Для владельца баланса % (is_ul = %) найдено несколько счетов/типов. Требуется однозначное сопоставление атрибутов', v_duplicate_owner, v_duplicate_is_ul;
+		end if;
+
+		create unique index on tmp_gbbps_owner (is_ul, owner_id);
+		analyze pg_temp.tmp_gbbps_owner;
+
+		-- Приоритетный портфель НПО: история инвестстратегии счета.
+		-- По правилу АФ НПО end_date стратегии включается в период действия.
+		-- Все интервалы ниже приводим к форме [dt_from, dt_until).
+		create temp table tmp_gbbps_strategy on commit drop as
+		select
+			o.is_ul,
+			o.owner_id,
+			his.name::text as portfolioinvest,
+			ishs.begin_date,
+			ishs.id as event_id,
+			greatest(ishs.begin_date::date, p_start_date) as dt_from,
+			least(ishs.end_date::date + 1, p_end_date + 1) as dt_until
+		from pg_temp.tmp_gbbps_owner o
+		join ourpension.invest_strategy_history_sharer ishs on ishs.sharer_id = o.sharer_id
+		join prod_line.hb_invest_strategy his on his.id = ishs.strategy_id
+		where p_service_type = 'NPO'
+			and ishs.begin_date < p_end_date + 1
+			and (ishs.end_date is null or ishs.end_date >= p_start_date)
+			and greatest(ishs.begin_date::date, p_start_date)
+				< least(ishs.end_date::date + 1, p_end_date + 1);
+
+		create index on tmp_gbbps_strategy (is_ul, owner_id, begin_date desc, event_id desc);
+		analyze pg_temp.tmp_gbbps_strategy;
+
+		-- Резервный портфель НПО: те же связи продукта, что используются
+		-- в portfolio_name функции get_pension_scheme_for_report.
+		-- Пересекаем периоды параметра продукта и связи профиля со стратегией.
+		create temp table tmp_gbbps_product_portfolio on commit drop as
+		select distinct
+			p.product_id,
+			his.name::text as portfolioinvest,
+			greatest(
+				tppip.validity_period_from::date, rhiss.date_begin::date, p_start_date
+			) as dt_from,
+			least(
+				tppip.validity_period_to::date + 1, rhiss.date_end::date + 1, p_end_date + 1
+			) as dt_until
+		from (
+			select distinct pr.product_id
+			from pg_temp.tmp_gbbps_product pr
+			where pr.product_id is not null
+		) p
+		join prod_line.pens_product_param_pl pppl on pppl.pens_product_id = p.product_id
+		join prod_line.table_param_pl_invest_profile tppip on tppip.pens_product_param_pl_id = pppl.id
+		join prod_line.hb_invest_profile hip on hip.id = tppip.hb_invest_profile_id
+		join prod_line.rel_hb_invest_profile_hb_invest_strategy rhiss on rhiss.hb_invest_profile_id = hip.id
+		join prod_line.hb_invest_strategy his on his.id = rhiss.hb_invest_strategy_id
+		where p_service_type = 'NPO'
+			and tppip.validity_period_from < p_end_date + 1
+			and (tppip.validity_period_to is null or tppip.validity_period_to >= p_start_date)
+			and rhiss.date_begin < p_end_date + 1
+			and (rhiss.date_end is null or rhiss.date_end >= p_start_date)
+			and greatest(tppip.validity_period_from::date, rhiss.date_begin::date, p_start_date)
+				< least(tppip.validity_period_to::date + 1, rhiss.date_end::date + 1, p_end_date + 1);
+
+		create index on tmp_gbbps_product_portfolio (product_id, dt_from, dt_until);
+		analyze pg_temp.tmp_gbbps_product_portfolio;
+
+		-- Разбиваем период только в даты изменения продукта/портфеля.
+		-- Начало и конец периода присутствуют у каждого владельца:
+		-- отсутствие продукта или портфеля не исключает его баланс.
+		create temp table tmp_gbbps_attributes on commit drop as
+		with points as (
+			select o.is_ul, o.owner_id, d.dt
+			from pg_temp.tmp_gbbps_owner o
+			cross join lateral (values (p_start_date), (p_end_date + 1)) d(dt)
+
+			union
+
+			select p.is_ul, p.owner_id, d.dt
+			from pg_temp.tmp_gbbps_product p
+			cross join lateral (values (p.dt_from), (p.dt_until)) d(dt)
+
+			union
+
+			select s.is_ul, s.owner_id, d.dt
+			from pg_temp.tmp_gbbps_strategy s
+			cross join lateral (values (s.dt_from), (s.dt_until)) d(dt)
+
+			union
+
+			select p.is_ul, p.owner_id, d.dt
+			from pg_temp.tmp_gbbps_product p
+			join pg_temp.tmp_gbbps_product_portfolio pp on pp.product_id = p.product_id
+				and pp.dt_from < p.dt_until and p.dt_from < pp.dt_until
+			cross join lateral (values
+				(greatest(p.dt_from, pp.dt_from)), (least(p.dt_until, pp.dt_until))
+			) d(dt)
+		),
+		periods as (
+			select
+				p.is_ul,
+				p.owner_id,
+				p.dt as dt_from,
+				lead(p.dt) over (partition by p.is_ul, p.owner_id order by p.dt) as dt_until
+			from points p
+		)
+		select distinct
+			r.is_ul,
+			r.owner_id,
+			r.dt_from,
+			r.dt_until,
+			p.product_name,
+			coalesce(pis.portfolioinvest, pp.portfolioinvest)::text as portfolioinvest,
+			o.account_type,
+			o.sharer_type
+		from periods r
+		join pg_temp.tmp_gbbps_owner o on o.is_ul = r.is_ul and o.owner_id = r.owner_id
+		left join pg_temp.tmp_gbbps_product p on p.is_ul = r.is_ul and p.owner_id = r.owner_id
+			and p.dt_from <= r.dt_from and r.dt_from < p.dt_until
+		left join lateral (
+			select s.portfolioinvest
+			from pg_temp.tmp_gbbps_strategy s
+			where s.is_ul = r.is_ul and s.owner_id = r.owner_id
+				and s.dt_from <= r.dt_from and r.dt_from < s.dt_until
+			order by s.begin_date desc, s.event_id desc
+			limit 1
+		) pis on true
+		left join pg_temp.tmp_gbbps_product_portfolio pp
+			on pis.portfolioinvest is null
+			and pp.product_id = p.product_id
+			and pp.dt_from <= r.dt_from and r.dt_from < pp.dt_until
+		where r.dt_from < r.dt_until;
+
+		-- Одинаковые значения атрибутов схлопнуты DISTINCT выше.
+		-- Несколько разных резервных портфелей на день нельзя присоединять
+		-- к одному балансу: это размножило бы сумму.
+		select a.owner_id, a.is_ul, a.dt_from
+		into v_duplicate_owner, v_duplicate_is_ul, v_duplicate_date
+		from pg_temp.tmp_gbbps_attributes a
+		group by a.is_ul, a.owner_id, a.dt_from
+		having count(*) > 1
+		order by a.is_ul, a.owner_id, a.dt_from
+		limit 1;
+
+		if found then
+			raise exception 'Несколько портфелей продукта для владельца % (is_ul = %) на дату %. Требуется однозначное назначение портфеля', v_duplicate_owner, v_duplicate_is_ul, v_duplicate_date;
+		end if;
+
+		create unique index on tmp_gbbps_attributes (is_ul, owner_id, dt_from);
+		analyze pg_temp.tmp_gbbps_attributes;
+		raise notice 'Подстановка атрибутов: %', clock_timestamp() - v_started_at;
+
 		v_started_at := clock_timestamp();
 
 		return query
@@ -130,11 +349,7 @@ AS $function$
 				where x.owner_id is not null
 			),
 			events as (
-				select
-					b.is_ul,
-					b.owner_id,
-					e.dt,
-					sum(e.delta) as delta
+				select b.is_ul, b.owner_id, e.dt, sum(e.delta) as delta
 				from balances b
 				cross join lateral (values
 					(greatest(b.start_date, p_start_date), b.amount),
@@ -155,62 +370,62 @@ AS $function$
 			),
 			segments as (
 				select
-					null::text as product_name,
-					b.dt_from,
-					b.dt_until,
+					a.product_name,
+					a.portfolioinvest,
+					a.account_type,
+					a.sharer_type,
+					greatest(b.dt_from, a.dt_from) as dt_from,
+					least(b.dt_until, a.dt_until) as dt_until,
 					b.amount
 				from owner_balance b
+				join pg_temp.tmp_gbbps_attributes a
+					on a.is_ul = b.is_ul and a.owner_id = b.owner_id
+					and a.dt_from < b.dt_until and b.dt_from < a.dt_until
 				where b.amount <> 0
-
-				union all
-
-				select
-					v.product_name,
-					greatest(b.dt_from, p.dt_from),
-					least(b.dt_until, p.dt_until),
-					v.amount
-				from owner_balance b
-				join pg_temp.tmp_gbbps_product p
-					on p.is_ul = b.is_ul and p.owner_id = b.owner_id
-				and p.dt_from < b.dt_until and b.dt_from < p.dt_until
-				cross join lateral (values (p.product_name, b.amount), (null::text, -b.amount))
-					v(product_name, amount)
-				where p.product_name is not null and b.amount <> 0
 			),
 			product_events as (
 				select
 					s.product_name,
+					s.portfolioinvest,
+					s.account_type,
+					s.sharer_type,
 					e.dt,
 					sum(e.delta) as delta
 				from segments s
-				cross join lateral (values (s.dt_from, s.amount), (s.dt_until, -s.amount))
-					e(dt, delta)
+				cross join lateral (values (s.dt_from, s.amount), (s.dt_until, -s.amount)) e(dt, delta)
 				where e.dt <= p_end_date
-				group by s.product_name, e.dt
+				group by s.product_name, s.portfolioinvest, s.account_type, s.sharer_type, e.dt
 			),
 			totals as (
 				select
 					e.product_name,
+					e.portfolioinvest,
+					e.account_type,
+					e.sharer_type,
 					e.dt,
 					lead(e.dt, 1, p_end_date + 1) over w as dt_until,
 					sum(e.delta) over w as amount
 				from product_events e
-				window w as (partition by e.product_name order by e.dt)
+				window w as (
+					partition by e.product_name, e.portfolioinvest, e.account_type, e.sharer_type
+					order by e.dt
+				)
 			)
 			select
 				t.dt + d.n,
 				t.product_name,
-				null::text,
+				t.portfolioinvest,
 				t.amount,
-				null::text,
-				null::text
+				t.account_type,
+				t.sharer_type
 			from totals t
 			cross join lateral generate_series(0, t.dt_until - t.dt - 1) d(n)
 			where t.amount <> 0
-			order by 1, 2;
+			order by 1, 2, 3, 5, 6;
 
 		raise notice 'Расчет по дням: %', clock_timestamp() - v_started_at;
-		drop table pg_temp.tmp_gbbps_product, pg_temp.tmp_gbbps_balance;
+		drop table pg_temp.tmp_gbbps_attributes, pg_temp.tmp_gbbps_product_portfolio,
+			pg_temp.tmp_gbbps_strategy, pg_temp.tmp_gbbps_owner,
+			pg_temp.tmp_gbbps_product, pg_temp.tmp_gbbps_balance;
 	end;
-$function$
-;
+$function$;
