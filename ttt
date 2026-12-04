@@ -1,271 +1,152 @@
-			
-			
-				select
-					gps.sharer_id,
-					gps.contract_id,
-					gps.name as pension_scheme_name,
-					gps.investment_portfolio_name,
-					gps.scheme_rule_name,
-					gps.mgd_accum,
-					gps.mgd_pay,
-					gps.inheritance_on_pay as inheritance_on_pay,
-					gps.inheritance_on_accum as inheritance_on_accum,
-					gps.min_deposit_value,
-					gps.scheme_contract_npo,
-					gps.oud
-				from actuary.get_pension_scheme_for_report(
-					'{14016958}'::integer[],
-					'{13334418}'::integer[],
-					'2026-01-01'::date,
-					'2026-06-30'::date,
-					'NPO'
-				) gps		
-			
-			
-			with base as (
-				select
-					s.id as sharer_id,
-					c.id as contract_id,
-					csh_sign.status_date as sing_date,
-					c.service_type,
-					case
-						when contract_product.id is null 
-							and sharer_product.id is not null 
-						then sharer_product.id
-						else contract_product.id
-					end as product_id
-				from ourpension.contract c
-				left join ourpension.sharer s on s.contract_id = c.id
-				left join lateral (
-					select distinct on (sph.sharer_id)
-						sph.pens_product_id as id
-					from ourpension.sharer_product_history sph
-					where sph.sharer_id = s.id
-						and sph.begin_date < (DATE '2026-06-30'::timestamp + time '24:00')
-						and (sph.end_date is null or sph.end_date > '2026-01-01'::date)
-					order by sph.sharer_id, sph.begin_date desc, sph.id desc
-				) sharer_product on true
-				left join lateral (
-					select distinct on (cph.contract_id)
-						cph.pens_product_id as id
-					from ourpension.contract_product_history cph
-					where cph.contract_id = c.id
-						and cph.begin_date < (DATE '2026-06-30'::timestamp + time '24:00')
-						and (cph.end_date is null or cph.end_date > '2026-01-01'::date)
-					order by cph.contract_id, cph.begin_date desc
-				) contract_product on true
-				left join lateral (
-			        select
-			            csh.status_date
-			        from ourpension.contract_statuses_history csh
-			        where csh.contract_id = c.id
-			          and csh.id = 1
-			        order by csh.status_date
-			        limit 1
-			    ) csh_sign on true
-				where c.id = 13334418
-					and s.id = 14016958
-					and s.individual_id is null
-					and  c.service_type = 'NPO'
-			)
-			select
-				ps.id as prod_line_pens_scheme_id, --ИД для фильтров в платформе
-				b.sharer_id::integer, --Номер счета, если выходим для участника
-				b.contract_id::integer, --Номер договора, если для вкладчика
-				ps.name::text as "number",  --Имя пенс схемы для старого поля "Номер"
-				ps.brief::text as "name", --Имя пенс схемы
-				pens_rule."name"::text as scheme_rule_name, --scheme_name в актуарной отчености (имя пенс правила)
-				portfolio_name.name::text as investment_portfolio_name, --название стратегии(partfolio invest)
-				min_pens.value::numeric as min_pension_value, --Мин. размер пенсии
-				min_inpay.value_decimal::numeric as min_deposit_value, --Мин. размер взноса
-				inher.on_pay::text[] as inheritance_on_pay, --Наследование в период накопления
-				inher.on_accum::text[] as inheritance_on_accum,  --Наследование в период выплат
-				oud.value::numeric as oud, --админ. взнос в фонд
-				duration.maximum::integer as duration_max, --Минимальный срок выплат
-				duration.minimum::integer as duration_min, --Максимальный срок выплат
-				mgd_accum.value_decimal::numeric as mgd_accum, --МГД в период накопления
-				mgd_pay.value_decimal::numeric as mgd_pay, --МГД в период накопит
-				war_per.warranty_period::integer as period_investment_horizont, --Период гарант восполнения
+-- DROP FUNCTION actuary.get_balance_by_fundsource_npo(text, date, date);
+
+CREATE OR REPLACE FUNCTION actuary.get_balance_by_fundsource_npo(p_name_in_pfr text, p_start_date date, p_end_date date)
+ RETURNS TABLE(yeartransaction integer, yeareffective integer, account_type text, sharer_type text, fundowner text, countaccount integer, value numeric, class_sharer text, scheme_contract text, portfolioinvest text, accountmodel text)
+ LANGUAGE plpgsql
+AS $function$
+	declare
+		v_datetime_end timestamp;
+	begin
+		
+		--Реализация расчета из процедуры class.balanceByFundNPO в НПФ360. av.kharchenko 07.04.2026
+		
+	if p_start_date is null or p_end_date is null then 
+		raise exception 'Inputs dates is NULL';
+	end if;	
+		
+	v_datetime_end = p_end_date::timestamp + interval '23 hours 59 minutes';  
+
+	return query
+	
+		with transaction_year as (
+			select distinct on (c.id)
+				c.id,
+				case 
+					when c.account_management_form = 'JOINT' then  'СПС'
+					when c.account_management_form = 'PERSONAL' then 'ИПС'
+				end	as ACCOUNT_TYPE,
 				case
-					when b.service_type = 'NPO'
-						then gd_npo.return_rate::numeric
-					when b.service_type = 'PDS'
-						then gd_pds.return_rate::numeric
-				end as gd_return_rate,
-				pp.name::text as pens_product_name,
-				ps.index_scheme::Text as scheme_contract_npo
-			from base b
-			join prod_line.pens_product pp on pp.id = b.product_id
-			join prod_line.pens_scheme ps on ps.id = pp.pens_scheme_accum_stage_id
+					when c.account_management_form = 'PERSONAL' and c.entity_id is null then 'ФЛ'
+					when c.account_management_form = 'JOINT' then  'ЮЛ'
+				end	as SHARER_TYPE,
+				cs.classSharer,
+				case
+					when f1.id = 12 and ps.number is not null then 'БОЛ_' || ps.number
+					when f1.id = 1 and ps.number is not null then 'БУД_' || ps.number
+					when f1.id = 100 and ps.number is not null then 'ПЕР_' || ps.number
+					when f1.id = 95 and ps.number is not null then 'ТС_' || ps.number
+					when f1.id = 52 and ps.number is not null then 'ОПФ_' || ps.number
+					when f1.id = 70 and ps.number is not null then 'ДБ_' || ps.number
+					else null::text
+				end as SCHEME_CONTRACT,
+				ps.investment_portfolio_name,
+				f.name_in_pfr,
+				extract(year from t.effective_date) as yearEffective,
+				ac.accountModel
+			from ourpension.contract c
+			join ourpension.sharer s on s.contract_id = c.id
+			join back_office.account a on a.owner_sharer_id = s.id
+			join back_office.transaction t on t.credit_account_id = a.id
+			join back_office.operation o on o.id = t.operation_id
+			join back_office.operation_document od on o.operation_document_id = od.id
+            join ourpension.ourpension.enums en on en.id = od.distribution_reason_enums_id
+			left join ourpension.fund f1 on f1.id = c.sign_fund_id
+			left join ourpension.pension_scheme ps on ps.id = s.scheme_id
 			left join lateral (
-				select
-					his.name
-				from prod_line.hb_invest_strategy his
-				join prod_line.rel_hb_invest_profile_hb_invest_strategy rhiss 
-					on rhiss.hb_invest_strategy_id = his.id
-				join prod_line.hb_invest_profile hip 
-					on hip.id = rhiss.hb_invest_profile_id
-				join prod_line.table_param_pl_invest_profile tppip 
-					on tppip.hb_invest_profile_id = hip.id
-				join prod_line.pens_product_param_pl pppl on pppl.id = tppip.pens_product_param_pl_id
-				where pppl.pens_product_id = pp.id
-					and tppip.validity_period_from <= '2026-06-30'::date
-					and (tppip.validity_period_to is null or tppip.validity_period_to >= '2026-01-01'::date)
-					and rhiss.date_begin <= '2026-06-30'::date
-					and (rhiss.date_end is null or rhiss.date_end >= '2026-01-01'::date)
-			) portfolio_name on true
+				select distinct on (cmh.contract_id)
+					cmh.contract_id,
+					vcm."label"::text as accountModel
+				from ourpension.contract_models_history cmh
+				join ourpension.voc_contract_models vcm on vcm.id = cmh.model_id
+				where cmh.contract_id = c.id
+					and cmh.start_date < v_datetime_end
+				order by cmh.contract_id, cmh.start_date desc
+			) ac on true 
 			left join lateral(
-				select
-					pr."name" 
-				from prod_line.rel_pens_scheme_pension_rules rpspr
-				join ourpension.pension_rule pr on pr.id = rpspr.pension_rule_id
-				where rpspr.pens_scheme_id = ps.id
-					and pr.date_begin <= '2026-06-30'::date
-					and (pr.date_end is null or pr.date_end >= '2026-01-01'::date)
-			) pens_rule on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДНакПериодС'
-			) mgd_accum on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДВыпПериодС'
-			) mgd_pay on true
-			left join lateral(
-				select
-					t_npo.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param t_npo 
-					on t_npo.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаНПО'
-					and t_npo.income_date_from <= '2026-06-30'::date
-					and (t_npo.income_date_to is null or t_npo.income_date_to >= '2026-01-01'::date)
-			) gd_npo on true
-			left join lateral(
-				select
-					t_pds.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param_pds t_pds 
-					on t_pds.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаПДС'
-					and t_pds.income_date_from <= '2026-06-30'::date
-					and (t_pds.income_date_to is null or t_pds.income_date_to >= '2026-01-01'::date)
-			) gd_pds on true
-			left join lateral(
-				select
-					coalesce(tpppt.min_term_from, tpppt.min_term_to) as minimum,
-					coalesce(tpppt.max_term_to, tpppt.max_term_from) as maximum
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_payment_term tpppt on tpppt.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'СрокВыплаты'
-				--limit 1
-			) duration on true
-			left join lateral(
-				select
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодНакопл'
-							then 'true'
-						end
-					) as on_accum,
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодВыплат'
-							then 'true'
-						end 
-					) as on_pay
-				from prod_line.param_pl pl
-				join prod_line.pens_product_param_pl pppp on pppp.param_pl_id = pl.id
-				left join prod_line.pens_product_param_pl_hb_param_pl_multiselect pphm 
-					on pphm.pens_product_param_pl_id = pppp.id
-				left join prod_line.hb_param_pl_multiselect hppm on hppm.id = pphm.hb_param_pl_multiselect_id
-				where pppp.pens_product_id = pp.id
-					and pl.brief = 'ПравопреемствоСмертьУчастника'			
-			) inher on true
-			left join lateral(
-				select 
-					coalesce(tppmp.min_pension_from, tppmp.min_pension_to) as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_minimum_pension tppmp on tppmp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МинРазмерПенсии'
-			) min_pens on true
-			left join lateral(
-				select
+				select distinct on (cch.contract_id)
 					case
-						when bool_or(
-							pppl.value_bool
-						) filter (
-							where pl.brief = 'ЕстьАдмВзнос'
-						) is true
-						then max(tppaf.amount_av) filter (
-							where pl.brief = 'АдмВзносВФонд'
-						)
-						else 0::numeric
-					end as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_administrative_fee tppaf 
-					on tppaf.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('ЕстьАдмВзнос','АдмВзносВФонд')
-			) oud on true
-			left join lateral(
-				select
-					coalesce(pppl.value_decimal, 0) as value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('МинРазмерРегулВзносаС', 'МинРазмерРегулВзносаПо')
-				order by
-					case
-						when pl.brief = 'МинРазмерРегулВзносаС' then 1
-						when pl.brief = 'МинРазмерРегулВзносаПо' then 2
-					end
-				limit 1
-			) min_inpay on true
-			left join lateral(
-				select
-					ppwp.warranty_period
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_warrant_period ppwp 
-					on ppwp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПериодГарантВосполнения'
-					and extract(year from b.sing_date) 
-						between ppwp.year_conclusion_from and ppwp.year_conclusion_to
-					and ppwp.validity_period_from <= '2026-06-30'::date
-					and (ppwp.validity_period_to is null or ppwp.validity_period_to >= '2026-01-01'::date)
-			) war_per on true
-			
-			
-			
-			-- DROP FUNCTION actuary.get_af_npo_fl_ul(text, date, date);
+						when cch.class_id = 1 then 'страховой' 
+						else 'инвестиционный'
+					end as classSharer
+				from ourpension.contract_class_history cch 
+				where cch.contract_id = c.id
+					and cch.begin_date >= p_start_date
+					and cch.begin_date < v_datetime_end
+				order by cch.contract_id, cch.begin_date desc
+			) cs on true
+			join ourpension.fund f on f.id = c.sign_fund_id
+			where en.enum_value_abbr = 'ПереходВФонд1ыйТранш'
+				and c.service_type = 'NPO'
+				and o.approved is not null
+				and (p_name_in_pfr is null or f.name_in_pfr = p_name_in_pfr)
+			order by c.id, t.effective_date desc
+		),
+		balance_end as (
+			select
+				ty.id,
+				sum(b.total_credit - b.total_debit) as VALUE
+			from transaction_year ty
+			join ourpension.sharer s on s.contract_id = ty.id
+			join back_office.account a on a.owner_sharer_id = s.id
+			join back_office.balance b on b.account_id = a.id
+			where b.start_date <= p_end_date
+				and b.end_date >= p_end_date
+			group by ty.id
+		),
+		pre_calculating as (
+			select
+				extract(year from p_start_date)as yearTransaction,
+				ty.yearEffective,
+				ty.ACCOUNT_TYPE,
+				ty.SHARER_TYPE,
+				ty.name_in_pfr::text as fundOwner,
+				ty.id as Accounts,
+				ty.classSharer,
+				ty.SCHEME_CONTRACT,
+				coalesce(be.VALUE, 0)::numeric as VALUE,
+				ty.investment_portfolio_name,
+				ty.accountModel
+			from transaction_year ty 
+			left join balance_end be on be.id = ty.id
+		)	
+/*		 RETURNS TABLE(yeartransaction integer, yeareffective integer, account_type text, sharer_type text,
+		 fundowner text, countaccount integer, value numeric, class_sharer text, scheme_contract text, 
+		 portfolioinvest text, accountmodel text)
+ LANGUAGE plpgsql
+		*/
+		select
+			pc.yearTransaction::integer,
+			pc.yearEffective::integer,
+			pc.ACCOUNT_TYPE::text,
+			pc.SHARER_TYPE::text,
+			pc.fundOwner::text,
+			count(pc.Accounts)::integer as countAccount,
+			sum(pc.VALUE)::numeric as VALUE,
+			pc.classSharer::text as CLASS_SHARER,
+			pc.SCHEME_CONTRACT::text,
+			pc.investment_portfolio_name::text as portfolioInvest,
+			pc.accountModel::text
+		from pre_calculating pc		
+		group by pc.yearTransaction, pc.yearEffective, pc.ACCOUNT_TYPE, pc.SHARER_TYPE, pc.fundOwner, pc.classSharer, pc.SCHEME_CONTRACT, pc.investment_portfolio_name, pc.accountModel;
+	
+	exception when others then
+			raise exception 'ERROR: %', sqlerrm;	
+		
+	END;
+$function$
+;
+
+
+
+
+----
+
+
+-- DROP FUNCTION actuary.get_af_npo_fl_ul(text, date, date);
 
 CREATE OR REPLACE FUNCTION actuary.get_af_npo_fl_ul(p_name_in_pfr text, p_start_date date, p_end_date date)
  RETURNS TABLE(nn integer, code integer, code_contract integer, code_sharer integer, selfnumber_sharer text, selfnumber_contract text, sign_date date, effective_date date, inpaymentfirst_date date, name_investor text, investor_sharer integer, status_sharer text, sex text, birth_date date, fund text, scheme_contract text, scheme_name text, portfolioinvest text, account_type text, registr_date date, class_sharer integer, oud numeric, segment bigint, value_income numeric, period_income text, assignee_type text, valueinpaymentcontract numeric, get_actuary_rate integer, balance_end numeric, balance_end_ips numeric, balance_transfer numeric, incomevaluetotal numeric, inpayment_value numeric, othertransfer_value numeric, value_pay numeric, condition text, respons text, start_date_pension date, period_pension text, pension_value numeric, indexation bigint, pension_next_pay_date date, suspend_pay_date date, period_pay_pension text, end_date_pension_period date, type integer, fixed_value bigint, actuary_rate numeric, valuereturn numeric, transactioninpaymentvalue1 numeric, transactioninpaymentvalue2 numeric, transactioninpaymentvalue3 numeric, age smallint, type_group text, contract_type integer, pension_count integer, end_date_pay_pension date, sharer_type text, valueinpaymentfirst numeric, balancebypensionstart numeric, fund_source text)
  LANGUAGE plpgsql
- --SET work_mem TO '1GB'
 AS $function$
 declare
     v_end_exclusive date := p_end_date + 1;
@@ -283,7 +164,7 @@ begin
     left join ourpension.fund f on f.id = c.fund_id
     where c.service_type = 'NPO'
       and s.individual_id is not null
-      and s.code_1c = 50184899
+      --and s.code_1c = 50184899
       and (p_name_in_pfr is null or f.name_in_pfr = p_name_in_pfr);
 
     create unique index on t_fl_scope_npo_af (sharer_id);
@@ -1150,8 +1031,7 @@ begin
 				c.code_1c::integer	 				as CODE_CONTRACT,	
 				s.code_1c::integer	 				as CODE_SHARER,
 				s."number" ::text 					as SELFNUMBER_SHARER,
-				--coalesce(c1.number::text, ) 
-				c.number::text as SELFNUMBER_CONTRACT,
+				coalesce(c1.number::text, c.number::text) as SELFNUMBER_CONTRACT,
 				csh_sign.status_date::date			as SIGN_DATE,
 				ssh_eff.status_date::date			as EFFECTIVE_DATE,
 				first_trans.fdate::date 			as inpaymentFirst_DATE,
@@ -1300,7 +1180,7 @@ begin
 		        limit 1
 		    ) clsh on true
 			left join lateral (
-				select distinct on (gps.sharer_id)
+				select
 					gps.sharer_id,
 					gps.contract_id,
 					gps.name as pension_scheme_name,
@@ -1525,492 +1405,3 @@ $function$
 
 
 
--- DROP FUNCTION actuary.get_pension_scheme_for_report(_int4, _int4, date, date, text);
-
-CREATE OR REPLACE FUNCTION actuary.get_pension_scheme_for_report(p_sharer_ids integer[], p_contract_ids integer[], p_start_date date, p_end_date date, p_service_type text)
- RETURNS TABLE(prod_line_pens_scheme_id bigint, sharer_id integer, contract_id integer, number text, name text, scheme_rule_name text, investment_portfolio_name text, min_pension_value numeric, min_deposit_value numeric, inheritance_on_pay text[], inheritance_on_accum text[], oud numeric, duration_max integer, duration_min integer, mgd_accum numeric, mgd_pay numeric, period_investment_horizont integer, gd_return_rate numeric, pens_product_name text, scheme_contract_npo text)
- LANGUAGE plpgsql
-AS $function$
-	declare
-		v_datetime_end timestamp;		
-	begin
-	
-	v_datetime_end = p_end_date::timestamp + interval '23 hours 59 minutes';
-		
-	if cardinality(p_sharer_ids) > 0 then
-		return query
-			with base as (
-				select
-					s.id as sharer_id,
-					c.id as contract_id,
-					csh_sign.status_date as sing_date,
-					c.service_type,
-					case
-						when p_contract_ids is null and sharer_product.id is not null then sharer_product.id
-						else contract_product.id
-					end as product_id
-				from ourpension.contract c
-				left join ourpension.sharer s on s.contract_id = c.id
-				left join lateral (
-					select distinct on (sph.sharer_id)
-						sph.pens_product_id as id
-					from ourpension.sharer_product_history sph
-					where sph.sharer_id = s.id
-						and sph.begin_date < v_datetime_end
-						and (sph.end_date is null or sph.end_date > p_start_date)
-					order by sph.sharer_id, sph.begin_date desc, sph.id desc
-				) sharer_product on true
-				left join lateral (
-					select distinct on (cph.contract_id)
-						cph.pens_product_id as id
-					from ourpension.contract_product_history cph
-					where cph.contract_id = c.id
-						and cph.begin_date < v_datetime_end
-						and (cph.end_date is null or cph.end_date > p_start_date)
-					order by cph.contract_id, cph.begin_date desc
-				) contract_product on true
-				left join lateral (
-			        select
-			            csh.status_date
-			        from ourpension.contract_statuses_history csh
-			        where csh.contract_id = c.id
-			          and csh.id = 1
-			        order by csh.status_date
-			        limit 1
-			    ) csh_sign on true
-				where (s.id = any(p_sharer_ids))
-					and (p_service_type is null or c.service_type = p_service_type)
-			)
-			select
-				ps.id as prod_line_pens_scheme_id, --ИД для фильтров в платформе
-				b.sharer_id::integer, --Номер счета, если выходим для участника
-				b.contract_id::integer, --Номер договора, если для вкладчика
-				ps.name::text as "number",  --Имя пенс схемы для старого поля "Номер"
-				ps.brief::text as "name", --Имя пенс схемы
-				pens_rule."name"::text as scheme_rule_name, --scheme_name в актуарной отчености (имя пенс правила)
-				portfolio_name.name::text as investment_portfolio_name, --название стратегии(partfolio invest)
-				min_pens.value::numeric as min_pension_value, --Мин. размер пенсии
-				min_inpay.value_decimal::numeric as min_deposit_value, --Мин. размер взноса
-				inher.on_pay::text[] as inheritance_on_pay, --Наследование в период накопления
-				inher.on_accum::text[] as inheritance_on_accum,  --Наследование в период выплат
-				oud.value::numeric as oud, --админ. взнос в фонд
-				duration.maximum::integer as duration_max, --Минимальный срок выплат
-				duration.minimum::integer as duration_min, --Максимальный срок выплат
-				mgd_accum.value_decimal::numeric as mgd_accum, --МГД в период накопления
-				mgd_pay.value_decimal::numeric as mgd_pay, --МГД в период накопит
-				war_per.warranty_period::integer as period_investment_horizont, --Период гарант восполнения
-				case
-					when b.service_type = 'NPO'
-						then gd_npo.return_rate::numeric
-					when b.service_type = 'PDS'
-						then gd_pds.return_rate::numeric
-				end as gd_return_rate,
-				pp.name::text as pens_product_name,
-				ps.index_scheme::Text as scheme_contract_npo
-			from base b
-			join prod_line.pens_product pp on pp.id = b.product_id
-			join prod_line.pens_scheme ps on ps.id = pp.pens_scheme_accum_stage_id
-			left join lateral (
-				select
-					his.name
-				from prod_line.hb_invest_strategy his
-				join prod_line.rel_hb_invest_profile_hb_invest_strategy rhiss 
-					on rhiss.hb_invest_strategy_id = his.id
-				join prod_line.hb_invest_profile hip 
-					on hip.id = rhiss.hb_invest_profile_id
-				join prod_line.table_param_pl_invest_profile tppip 
-					on tppip.hb_invest_profile_id = hip.id
-				join prod_line.pens_product_param_pl pppl on pppl.id = tppip.pens_product_param_pl_id
-				where pppl.pens_product_id = pp.id
-					and tppip.validity_period_from <= p_end_date
-					and (tppip.validity_period_to is null or tppip.validity_period_to >= p_start_date)
-					and rhiss.date_begin <= p_end_date
-					and (rhiss.date_end is null or rhiss.date_end >= p_start_date)
-			) portfolio_name on true
-			left join lateral(
-				select
-					pr."name" 
-				from prod_line.rel_pens_scheme_pension_rules rpspr
-				join ourpension.pension_rule pr on pr.id = rpspr.pension_rule_id
-				where rpspr.pens_scheme_id = ps.id
-					and pr.date_begin <= p_end_date
-					and (pr.date_end is null or pr.date_end >= p_start_date)
-			) pens_rule on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДНакПериодС'
-			) mgd_accum on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДВыпПериодС'
-			) mgd_pay on true
-			left join lateral(
-				select
-					t_npo.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param t_npo 
-					on t_npo.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаНПО'
-					and t_npo.income_date_from <= p_end_date
-					and (t_npo.income_date_to is null or t_npo.income_date_to >= p_start_date)
-			) gd_npo on true
-			left join lateral(
-				select
-					t_pds.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param_pds t_pds 
-					on t_pds.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаПДС'
-					and t_pds.income_date_from <= p_end_date
-					and (t_pds.income_date_to is null or t_pds.income_date_to >= p_start_date)
-			) gd_pds on true
-			left join lateral(
-				select
-					coalesce(tpppt.min_term_from, tpppt.min_term_to) as minimum,
-					coalesce(tpppt.max_term_to, tpppt.max_term_from) as maximum
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_payment_term tpppt on tpppt.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'СрокВыплаты'
-			) duration on true
-			left join lateral(
-				select
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодНакопл'
-							then 'true'
-						end
-					) as on_accum,
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодВыплат'
-							then 'true'
-						end 
-					) as on_pay
-				from prod_line.param_pl pl
-				join prod_line.pens_product_param_pl pppp on pppp.param_pl_id = pl.id
-				left join prod_line.pens_product_param_pl_hb_param_pl_multiselect pphm 
-					on pphm.pens_product_param_pl_id = pppp.id
-				left join prod_line.hb_param_pl_multiselect hppm on hppm.id = pphm.hb_param_pl_multiselect_id
-				where pppp.pens_product_id = pp.id
-					and pl.brief = 'ПравопреемствоСмертьУчастника'			
-			) inher on true
-			left join lateral(
-				select 
-					coalesce(tppmp.min_pension_from, tppmp.min_pension_to) as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_minimum_pension tppmp on tppmp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МинРазмерПенсии'
-			) min_pens on true
-			left join lateral(
-				select
-					case
-						when bool_or(
-							pppl.value_bool
-						) filter (
-							where pl.brief = 'ЕстьАдмВзнос'
-						) is true
-						then max(tppaf.amount_av) filter (
-							where pl.brief = 'АдмВзносВФонд'
-						)
-						else 0::numeric
-					end as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_administrative_fee tppaf 
-					on tppaf.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('ЕстьАдмВзнос','АдмВзносВФонд')
-			) oud on true
-			left join lateral(
-				select
-					coalesce(pppl.value_decimal, 0) as value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('МинРазмерРегулВзносаС', 'МинРазмерРегулВзносаПо')
-				order by
-					case
-						when pl.brief = 'МинРазмерРегулВзносаС' then 1
-						when pl.brief = 'МинРазмерРегулВзносаПо' then 2
-					end
-				limit 1
-			) min_inpay on true
-			left join lateral(
-				select
-					ppwp.warranty_period
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_warrant_period ppwp 
-					on ppwp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПериодГарантВосполнения'
-					and extract(year from b.sing_date) 
-						between ppwp.year_conclusion_from and ppwp.year_conclusion_to
-					and ppwp.validity_period_from <= p_end_date
-					and (ppwp.validity_period_to is null or ppwp.validity_period_to >= p_start_date)
-			) war_per on true;
-	end if;	
-	
-	if cardinality(p_contract_ids) > 0 and cardinality(p_sharer_ids) > 0 then
-	
-		return query
-			with base as (
-				select
-					s.id as sharer_id,
-					c.id as contract_id,
-					csh_sign.status_date as sing_date,
-					c.service_type,
-					case
-						when contract_product.id is null 
-							and sharer_product.id is not null 
-						then sharer_product.id
-						else contract_product.id
-					end as product_id
-				from ourpension.contract c
-				left join ourpension.sharer s on s.contract_id = c.id
-				left join lateral (
-					select distinct on (sph.sharer_id)
-						sph.pens_product_id as id
-					from ourpension.sharer_product_history sph
-					where sph.sharer_id = s.id
-						and sph.begin_date < v_datetime_end
-						and (sph.end_date is null or sph.end_date > p_start_date)
-					order by sph.sharer_id, sph.begin_date desc, sph.id desc
-				) sharer_product on true
-				left join lateral (
-					select distinct on (cph.contract_id)
-						cph.pens_product_id as id
-					from ourpension.contract_product_history cph
-					where cph.contract_id = c.id
-						and cph.begin_date < v_datetime_end
-						and (cph.end_date is null or cph.end_date > p_start_date)
-					order by cph.contract_id, cph.begin_date desc
-				) contract_product on true
-				left join lateral (
-			        select
-			            csh.status_date
-			        from ourpension.contract_statuses_history csh
-			        where csh.contract_id = c.id
-			          and csh.id = 1
-			        order by csh.status_date
-			        limit 1
-			    ) csh_sign on true
-				where (c.id = any(p_contract_ids))
-					and (s.id = any(p_sharer_ids))
-					and s.individual_id is null
-					and (p_service_type is null or c.service_type = p_service_type)
-			)
-			select
-				ps.id as prod_line_pens_scheme_id, --ИД для фильтров в платформе
-				b.sharer_id::integer, --Номер счета, если выходим для участника
-				b.contract_id::integer, --Номер договора, если для вкладчика
-				ps.name::text as "number",  --Имя пенс схемы для старого поля "Номер"
-				ps.brief::text as "name", --Имя пенс схемы
-				pens_rule."name"::text as scheme_rule_name, --scheme_name в актуарной отчености (имя пенс правила)
-				portfolio_name.name::text as investment_portfolio_name, --название стратегии(partfolio invest)
-				min_pens.value::numeric as min_pension_value, --Мин. размер пенсии
-				min_inpay.value_decimal::numeric as min_deposit_value, --Мин. размер взноса
-				inher.on_pay::text[] as inheritance_on_pay, --Наследование в период накопления
-				inher.on_accum::text[] as inheritance_on_accum,  --Наследование в период выплат
-				oud.value::numeric as oud, --админ. взнос в фонд
-				duration.maximum::integer as duration_max, --Минимальный срок выплат
-				duration.minimum::integer as duration_min, --Максимальный срок выплат
-				mgd_accum.value_decimal::numeric as mgd_accum, --МГД в период накопления
-				mgd_pay.value_decimal::numeric as mgd_pay, --МГД в период накопит
-				war_per.warranty_period::integer as period_investment_horizont, --Период гарант восполнения
-				case
-					when b.service_type = 'NPO'
-						then gd_npo.return_rate::numeric
-					when b.service_type = 'PDS'
-						then gd_pds.return_rate::numeric
-				end as gd_return_rate,
-				pp.name::text as pens_product_name,
-				ps.index_scheme::Text as scheme_contract_npo
-			from base b
-			join prod_line.pens_product pp on pp.id = b.product_id
-			join prod_line.pens_scheme ps on ps.id = pp.pens_scheme_accum_stage_id
-			left join lateral (
-				select
-					his.name
-				from prod_line.hb_invest_strategy his
-				join prod_line.rel_hb_invest_profile_hb_invest_strategy rhiss 
-					on rhiss.hb_invest_strategy_id = his.id
-				join prod_line.hb_invest_profile hip 
-					on hip.id = rhiss.hb_invest_profile_id
-				join prod_line.table_param_pl_invest_profile tppip 
-					on tppip.hb_invest_profile_id = hip.id
-				join prod_line.pens_product_param_pl pppl on pppl.id = tppip.pens_product_param_pl_id
-				where pppl.pens_product_id = pp.id
-					and tppip.validity_period_from <= p_end_date
-					and (tppip.validity_period_to is null or tppip.validity_period_to >= p_start_date)
-					and rhiss.date_begin <= p_end_date
-					and (rhiss.date_end is null or rhiss.date_end >= p_start_date)
-			) portfolio_name on true
-			left join lateral(
-				select
-					pr."name" 
-				from prod_line.rel_pens_scheme_pension_rules rpspr
-				join ourpension.pension_rule pr on pr.id = rpspr.pension_rule_id
-				where rpspr.pens_scheme_id = ps.id
-					and pr.date_begin <= p_end_date
-					and (pr.date_end is null or pr.date_end >= p_start_date)
-			) pens_rule on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДНакПериодС'
-			) mgd_accum on true
-			left join lateral(
-				select 
-					pppl.value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МГДВыпПериодС'
-			) mgd_pay on true
-			left join lateral(
-				select
-					t_npo.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param t_npo 
-					on t_npo.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаНПО'
-					and t_npo.income_date_from <= p_end_date
-					and (t_npo.income_date_to is null or t_npo.income_date_to >= p_start_date)
-			) gd_npo on true
-			left join lateral(
-				select
-					t_pds.return_rate
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_guarant_income_param_pds t_pds 
-					on t_pds.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПараметрыГарантДоходаПДС'
-					and t_pds.income_date_from <= p_end_date
-					and (t_pds.income_date_to is null or t_pds.income_date_to >= p_start_date)
-			) gd_pds on true
-			left join lateral(
-				select
-					coalesce(tpppt.min_term_from, tpppt.min_term_to) as minimum,
-					coalesce(tpppt.max_term_to, tpppt.max_term_from) as maximum
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_payment_term tpppt on tpppt.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'СрокВыплаты'
-				--limit 1
-			) duration on true
-			left join lateral(
-				select
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодНакопл'
-							then 'true'
-						end
-					) as on_accum,
-					array_agg(distinct 
-						case
-							when hppm.brief = 'НеПредусмотрено' or hppm.brief is null
-							then 'false'
-							when hppm.brief = 'ПредусмотрПериодНакоплИВыплат' or hppm.brief = 'ПредусмотрПериодВыплат'
-							then 'true'
-						end 
-					) as on_pay
-				from prod_line.param_pl pl
-				join prod_line.pens_product_param_pl pppp on pppp.param_pl_id = pl.id
-				left join prod_line.pens_product_param_pl_hb_param_pl_multiselect pphm 
-					on pphm.pens_product_param_pl_id = pppp.id
-				left join prod_line.hb_param_pl_multiselect hppm on hppm.id = pphm.hb_param_pl_multiselect_id
-				where pppp.pens_product_id = pp.id
-					and pl.brief = 'ПравопреемствоСмертьУчастника'			
-			) inher on true
-			left join lateral(
-				select 
-					coalesce(tppmp.min_pension_from, tppmp.min_pension_to) as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				join prod_line.table_param_pl_minimum_pension tppmp on tppmp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'МинРазмерПенсии'
-			) min_pens on true
-			left join lateral(
-				select
-					case
-						when bool_or(
-							pppl.value_bool
-						) filter (
-							where pl.brief = 'ЕстьАдмВзнос'
-						) is true
-						then max(tppaf.amount_av) filter (
-							where pl.brief = 'АдмВзносВФонд'
-						)
-						else 0::numeric
-					end as value
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_administrative_fee tppaf 
-					on tppaf.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('ЕстьАдмВзнос','АдмВзносВФонд')
-			) oud on true
-			left join lateral(
-				select
-					coalesce(pppl.value_decimal, 0) as value_decimal
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				where pppl.pens_product_id = pp.id
-					and pl.brief in ('МинРазмерРегулВзносаС', 'МинРазмерРегулВзносаПо')
-				order by
-					case
-						when pl.brief = 'МинРазмерРегулВзносаС' then 1
-						when pl.brief = 'МинРазмерРегулВзносаПо' then 2
-					end
-				limit 1
-			) min_inpay on true
-			left join lateral(
-				select
-					ppwp.warranty_period
-				from prod_line.pens_product_param_pl pppl
-				join prod_line.param_pl pl on pl.id = pppl.param_pl_id
-				left join prod_line.table_param_pl_warrant_period ppwp 
-					on ppwp.pens_product_param_pl_id = pppl.id
-				where pppl.pens_product_id = pp.id
-					and pl.brief = 'ПериодГарантВосполнения'
-					and extract(year from b.sing_date) 
-						between ppwp.year_conclusion_from and ppwp.year_conclusion_to
-					and ppwp.validity_period_from <= p_end_date
-					and (ppwp.validity_period_to is null or ppwp.validity_period_to >= p_start_date)
-			) war_per on true;
-	end if;
-
-	end;
-$function$
-;
