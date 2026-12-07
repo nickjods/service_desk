@@ -1,8 +1,8 @@
 -- Актуализация по приложенному AF NPO FL UL от 07.12.2026.
 -- Сигнатура и порядок выходных столбцов сохранены.
 
-CREATE OR REPLACE FUNCTION actuary.get_npo_statistics(p_name_in_pfr text, p_start_date date, p_end_date date)
- RETURNS TABLE(code_contract integer, code_sharer integer, code integer, selfnumber_contract text, selfnumber_sharer text, sign_date date, effective_date date, name_investor text, birth_date date, age integer, sex text, fund text, schema_contract text, scheme_name text, portfolioinvest text, registr_date date, class_sharer text, inpaymentfirst_date date, assigneepaydate date, unusetransferdate date, transferspsdate date, investor_sharer integer, start_date_pension date, period_pension text, end_date_pension_period date, suspend_pay_date date, suspend_repay_date date, close_date date, closereason text, death_date date, documentalivedate date)
+CREATE OR REPLACE FUNCTION actuary.get_af_ul_401(p_name_in_pfr text, p_start_date date, p_end_date date)
+ RETURNS TABLE(nn integer, code integer, selfnumber_sharer text, selfnumber_contract text, sign_date date, schema_contract text, class_sharer integer, segment integer, value_income numeric, period_income text, balance_start_value numeric, balance_end_value numeric, balance_end_value_sps numeric, sps_end_value numeric, balance_transfer numeric, inpayment_value numeric, othertransfer_value numeric, value_pay numeric, "CONDITION" text, respons text, commitment text, sharercode integer, recordnumber integer, contractcode integer)
  LANGUAGE plpgsql
 AS $function$
 	declare
@@ -18,8 +18,8 @@ AS $function$
 		v_end_exclusive := p_end_date + 1;
 
 		-- Полный круг счетов до отбора по остаткам, движениям и статусам.
-		drop table if exists pg_temp.t_scope_npo_stat;
-		create temp table t_scope_npo_stat on commit drop as
+		drop table if exists pg_temp.t_scope_npo_401;
+		create temp table t_scope_npo_401 on commit drop as
 		select
 			s.id as sharer_id,
 			s.contract_id,
@@ -49,27 +49,35 @@ AS $function$
 					)
 				)
 			)
-			;
+			and s.individual_id is null;
 
-		create unique index on t_scope_npo_stat (sharer_id);
-		create index on t_scope_npo_stat (contract_id);
-		analyze t_scope_npo_stat;
+		create unique index on t_scope_npo_401 (sharer_id);
+		create index on t_scope_npo_401 (contract_id);
+		analyze t_scope_npo_401;
 
-		drop table if exists pg_temp.t_fin_sharers_npo_stat;
-		create temp table t_fin_sharers_npo_stat on commit drop as
-		select sc.sharer_id, sc.contract_id, sc.is_ul
-		from t_scope_npo_stat sc;
+		drop table if exists pg_temp.t_fin_sharers_npo_401;
+		create temp table t_fin_sharers_npo_401 on commit drop as
+		select s.id as sharer_id, s.contract_id, (s.individual_id is null) as is_ul,
+			exists (
+				select 1 from ourpension.sharer_params sp
+				where sp.sharer_id = s.id and sp.sharer_type in ('KIPS', 'IPS_P', 'IPS')
+			) as is_ips
+		from ourpension.sharer s
+		join (select distinct sc.contract_id from t_scope_npo_401 sc) uc on uc.contract_id = s.contract_id
+		where s.individual_id is not null or exists (
+			select 1 from t_scope_npo_401 sc where sc.sharer_id = s.id
+		);
 
-		create unique index on t_fin_sharers_npo_stat (sharer_id);
-		analyze t_fin_sharers_npo_stat;
+		create unique index on t_fin_sharers_npo_401 (sharer_id);
+		analyze t_fin_sharers_npo_401;
 
 		-- Один account_id в кэше. Личные субсчета физлица не размножаются
 		-- по его пенсионным счетам: в AF денежная привязка идет по owner_sharer_id.
-		drop table if exists pg_temp.t_accounts_npo_stat;
-		create temp table t_accounts_npo_stat on commit drop as
+		drop table if exists pg_temp.t_accounts_npo_401;
+		create temp table t_accounts_npo_401 on commit drop as
 		with ul_contracts as (
 			select distinct sc.contract_id
-			from t_scope_npo_stat sc
+			from t_scope_npo_401 sc
 			where sc.is_ul
 		)
 		select
@@ -77,16 +85,16 @@ AS $function$
 			fs.sharer_id,
 			uc.contract_id
 		from back_office.account a
-		left join t_fin_sharers_npo_stat fs on fs.sharer_id = a.owner_sharer_id
+		left join t_fin_sharers_npo_401 fs on fs.sharer_id = a.owner_sharer_id
 		left join ul_contracts uc on uc.contract_id = a.owner_contract_id
 		where fs.sharer_id is not null or uc.contract_id is not null;
 
-		create unique index on t_accounts_npo_stat (account_id);
-		analyze t_accounts_npo_stat;
+		create unique index on t_accounts_npo_401 (account_id);
+		analyze t_accounts_npo_401;
 
 		-- Единственное чтение исходных проводок, одна строка на transaction.id.
-		drop table if exists pg_temp.t_tx_npo_stat;
-		create temp table t_tx_npo_stat on commit drop as
+		drop table if exists pg_temp.t_tx_npo_401;
+		create temp table t_tx_npo_401 on commit drop as
 		select
 			t.id as transaction_id,
 			t.operation_id,
@@ -100,24 +108,25 @@ AS $function$
 			(o.id is not null) as operation_exists,
 			(o.approved is not null and o.deleted is null and o.revoked is null) as is_posted
 		from back_office.transaction t
-		left join t_accounts_npo_stat ca on ca.account_id = t.credit_account_id
-		left join t_accounts_npo_stat da on da.account_id = t.debit_account_id
+		left join t_accounts_npo_401 ca on ca.account_id = t.credit_account_id
+		left join t_accounts_npo_401 da on da.account_id = t.debit_account_id
 		left join back_office.operation o on o.id = t.operation_id
 		left join back_office.operation_type ot on ot.id = o.operation_type_id
-		where t.effective_date < v_end_exclusive
+		where t.effective_date >= p_start_date
+			and t.effective_date < v_end_exclusive
 			and (ca.account_id is not null or da.account_id is not null);
 
-		create unique index on t_tx_npo_stat (transaction_id);
-		create index on t_tx_npo_stat (credit_sharer_id, effective_date);
-		create index on t_tx_npo_stat (debit_sharer_id, effective_date);
-		create index on t_tx_npo_stat (credit_contract_id, effective_date);
-		create index on t_tx_npo_stat (debit_contract_id, effective_date);
-		analyze t_tx_npo_stat;
+		create unique index on t_tx_npo_401 (transaction_id);
+		create index on t_tx_npo_401 (credit_sharer_id, effective_date);
+		create index on t_tx_npo_401 (debit_sharer_id, effective_date);
+		create index on t_tx_npo_401 (credit_contract_id, effective_date);
+		create index on t_tx_npo_401 (debit_contract_id, effective_date);
+		analyze t_tx_npo_401;
 
 		-- Единственное чтение исходных остатков. S = счет, C = договор ЮЛ.
 		-- Интервалы balance включают обе даты; начало отчета AF = p_start_date - 1.
-		drop table if exists pg_temp.t_balance_npo_stat;
-		create temp table t_balance_npo_stat on commit drop as
+		drop table if exists pg_temp.t_balance_npo_401;
+		create temp table t_balance_npo_401 on commit drop as
 		select
 			ow.owner_kind,
 			ow.owner_id,
@@ -125,7 +134,7 @@ AS $function$
 			b.end_date,
 			coalesce(sum(b.total_credit - b.total_debit), 0)::numeric as balance_value
 		from back_office.balance b
-		join t_accounts_npo_stat a on a.account_id = b.account_id
+		join t_accounts_npo_401 a on a.account_id = b.account_id
 		cross join lateral (values
 			('S'::text, a.sharer_id),
 			('C'::text, a.contract_id)
@@ -135,11 +144,11 @@ AS $function$
 			and b.end_date >= p_start_date - 1
 		group by ow.owner_kind, ow.owner_id, b.start_date, b.end_date;
 
-		create index on t_balance_npo_stat (owner_kind, owner_id, start_date, end_date);
-		analyze t_balance_npo_stat;
+		create index on t_balance_npo_401 (owner_kind, owner_id, start_date, end_date);
+		analyze t_balance_npo_401;
 
-		drop table if exists pg_temp.t_balance_period_npo_stat;
-		create temp table t_balance_period_npo_stat on commit drop as
+		drop table if exists pg_temp.t_balance_period_npo_401;
+		create temp table t_balance_period_npo_401 on commit drop as
 		select
 			b.owner_kind,
 			b.owner_id,
@@ -149,23 +158,23 @@ AS $function$
 			sum(b.balance_value) filter (
 				where p_end_date between b.start_date and b.end_date
 			) as balance_end_raw
-		from t_balance_npo_stat b
+		from t_balance_npo_401 b
 		group by b.owner_kind, b.owner_id;
 
-		create unique index on t_balance_period_npo_stat (owner_kind, owner_id);
-		analyze t_balance_period_npo_stat;
+		create unique index on t_balance_period_npo_401 (owner_kind, owner_id);
+		analyze t_balance_period_npo_401;
 
 		-- Для ЮЛ проверяется суммарный остаток договора хотя бы за один день,
 		-- а не положительная строка отдельной мнемоники.
-		drop table if exists pg_temp.t_ul_positive_npo_stat;
-		create temp table t_ul_positive_npo_stat on commit drop as
+		drop table if exists pg_temp.t_ul_positive_npo_401;
+		create temp table t_ul_positive_npo_401 on commit drop as
 		with events as (
 			select b.owner_id, greatest(b.start_date, p_start_date) as dt, b.balance_value as delta
-			from t_balance_npo_stat b
+			from t_balance_npo_401 b
 			where b.owner_kind = 'C' and b.end_date >= p_start_date
 			union all
 			select b.owner_id, b.end_date + 1 as dt, -b.balance_value as delta
-			from t_balance_npo_stat b
+			from t_balance_npo_401 b
 			where b.owner_kind = 'C'
 				and b.end_date >= p_start_date and b.end_date < p_end_date
 		), daily_events as (
@@ -181,14 +190,14 @@ AS $function$
 		from running r
 		where r.balance_value > 0;
 
-		create unique index on t_ul_positive_npo_stat (contract_id);
-		analyze t_ul_positive_npo_stat;
+		create unique index on t_ul_positive_npo_401 (contract_id);
+		analyze t_ul_positive_npo_401;
 
-		drop table if exists pg_temp.t_eligible_npo_stat;
-		create temp table t_eligible_npo_stat on commit drop as
+		drop table if exists pg_temp.t_eligible_npo_401;
+		create temp table t_eligible_npo_401 on commit drop as
 		select sc.*
-		from t_scope_npo_stat sc
-		left join t_balance_period_npo_stat bp
+		from t_scope_npo_401 sc
+		left join t_balance_period_npo_401 bp
 			on bp.owner_kind = case when sc.is_ul then 'C' else 'S' end
 			and bp.owner_id = case when sc.is_ul then sc.contract_id else sc.sharer_id end
 		left join lateral (
@@ -212,7 +221,7 @@ AS $function$
 				coalesce(bp.balance_start_raw, 0) <> 0
 				or coalesce(bp.balance_end_raw, 0) <> 0
 				or exists (
-					select 1 from t_tx_npo_stat tx
+					select 1 from t_tx_npo_401 tx
 					where (tx.credit_sharer_id = sc.sharer_id or tx.debit_sharer_id = sc.sharer_id)
 						and tx.effective_date >= p_start_date
 				)
@@ -239,76 +248,42 @@ AS $function$
 				)
 				-- Кредитовая сторона договора, как в chek_moves ветки ЮЛ AF.
 				or exists (
-					select 1 from t_tx_npo_stat tx
+					select 1 from t_tx_npo_401 tx
 					where tx.credit_contract_id = sc.contract_id
 						and tx.operation_exists and tx.effective_date >= p_start_date
 				)
 				or exists (
-					select 1 from t_ul_positive_npo_stat up where up.contract_id = sc.contract_id
+					select 1 from t_ul_positive_npo_401 up where up.contract_id = sc.contract_id
 				)
 			))
 		);
 
-		create unique index on t_eligible_npo_stat (sharer_id);
-		create index on t_eligible_npo_stat (contract_id);
-		analyze t_eligible_npo_stat;
+		create unique index on t_eligible_npo_401 (sharer_id);
+		create index on t_eligible_npo_401 (contract_id);
+		analyze t_eligible_npo_401;
 
 		-- Атрибуты на отчетный период из тех же источников, что в AF NPO FL UL.
-		drop table if exists pg_temp.t_base_npo_stat;
-		create temp table t_base_npo_stat on commit drop as
-		-- Одинаковые записи sharer_params не создают повторные строки счета.
-		select distinct
+		drop table if exists pg_temp.t_base_npo_401;
+		create temp table t_base_npo_401 on commit drop as
+		select
 			es.sharer_id,
 			es.contract_id,
 			es.is_ul,
-			case when es.is_ul then e.counterparty_code_1c
-				else coalesce(i.counterparty_code_1c, i1.counterparty_code_1c, i.code_1c, i1.code_1c)
-			end as code,
+			e.counterparty_code_1c as code,
 			c.code_1c as contract_code_1c,
 			s.code_1c as sharer_code_1c,
 			s.number as sharer_number,
-			case when c.entity_id is null then c.number else coalesce(c1.number, c.number) end as contract_number,
-			case when es.is_ul then csh_sign.status_date::date
-				else coalesce(c.date, csh_sign.status_date::date) end as sign_date,
-			ssh_eff.status_date::date as effective_date,
-			case when es.is_ul then (c.entity_id || e.short_name)::text
-				when c.entity_id is null then 'ФЛ' else e.name end as name_investor,
-			case when es.is_ul or c.individual_id is null then 1::integer end as investor_sharer,
-			case when not es.is_ul then
-				case coalesce(i.sex, i1.sex) when 'M' then 'М' when 'F' then 'Ж' end
-			end as sex,
-			case when not es.is_ul then coalesce(i.birth_date, i1.birth_date) end as birth_date,
-			case when not es.is_ul then
-				extract(year from age(p_end_date, coalesce(i.birth_date, i1.birth_date)))::integer
-			end as age,
-			f1.name_in_pfr as fund,
-			s.created::date as registr_date,
-			case when sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS') then 'СПС'
-				when sp.sharer_type in ('KIPS', 'IPS_P', 'IPS') then 'ИПС' end as account_type,
-			case when es.is_ul then 'ЮЛ' else 'ФЛ' end as sharer_type,
+			coalesce(c1.number, c.number) as contract_number,
+			csh_sign.status_date::date as sign_date,
 			case when clsh.name = 'Инвестиционный' then 1::integer else 2::integer end as class_sharer,
-			case when clsh.name = 'Инвестиционный' then 'инвестиционный' else 'страховой' end as class_sharer_name,
-			pis.portfolioinvest,
-			sdp.period_start_date::date as start_date_pension,
-			lower(edp.short_name) as period_pension,
-			case when edp.short_name = 'Срочная' then edp.period_end_date::date end as end_date_pension_period,
-			psh.status_date::date as suspend_pay_date,
-			csh_close.status_date::date as close_date,
-			term_res.closereason,
-			di.death_date::date,
-			di.death_info_date::date as documentalivedate
-		from t_eligible_npo_stat es
+			coalesce(ve.value_income, 0)::numeric as value_income,
+			case when c.account_management_form = 'JOINT' then 'Фонд, в пределах остатка счета'
+				when c.account_management_form = 'PERSONAL' then 'Фонд, в объеме обязательств по выплате'
+			end as respons
+		from t_eligible_npo_401 es
 		join ourpension.sharer s on s.id = es.sharer_id
 		join ourpension.contract c on c.id = es.contract_id
-		join ourpension.sharer_params sp on sp.sharer_id = s.id
-			and (
-				(es.is_ul and sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS', 'KIPS'))
-				or (not es.is_ul and sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS', 'KIPS', 'IPS_P', 'IPS'))
-			)
 		left join ourpension.entity e on e.id = c.entity_id
-		left join ourpension.individual i on not es.is_ul and i.id = c.individual_id
-		left join ourpension.individual i1 on not es.is_ul and i1.id = s.individual_id
-		left join ourpension.fund f1 on f1.id = c.sign_fund_id
 		left join lateral (
 			select ca.number
 			from ourpension.contract ca
@@ -318,16 +293,6 @@ AS $function$
 			limit 1
 		) c1 on true
 		left join lateral (
-			select his.name as portfolioinvest
-			from ourpension.invest_strategy_history_sharer ishs
-			join prod_line.hb_invest_strategy his on his.id = ishs.strategy_id
-			where ishs.sharer_id = s.id
-				and ishs.begin_date < v_end_exclusive
-				and (ishs.end_date is null or ishs.end_date >= p_start_date)
-			order by ishs.begin_date desc, ishs.id desc
-			limit 1
-		) pis on true
-		left join lateral (
 			select cc.name
 			from ourpension.sharer_class_history sch
 			join ourpension.contract_classes cc on cc.id = sch.class_id
@@ -336,14 +301,6 @@ AS $function$
 			limit 1
 		) clsh on true
 		left join lateral (
-			select ssh.status_date
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = s.id and ssh.status_date < v_end_exclusive
-				and ((es.is_ul and ssh.id = 1) or (not es.is_ul and ssh.code in ('GA0', 'HA0')))
-			order by ssh.status_date, ssh.id
-			limit 1
-		) ssh_eff on true
-		left join lateral (
 			select csh.status_date
 			from ourpension.contract_statuses_history csh
 			where csh.contract_id = c.id and csh.id = 1 and csh.status_date < v_end_exclusive
@@ -351,183 +308,170 @@ AS $function$
 			limit 1
 		) csh_sign on true
 		left join lateral (
-			select adi.death_date, adi.death_info_date
-			from ourpension.application_death_info adi
-			where not es.is_ul and adi.individual_id = coalesce(i.id, i1.id)
-				and adi.accepted is not null and adi.canceled is null and adi.rejected is null
-			order by adi.version desc
+			select case when cp.min_annual_income_period > 0 then cp.min_annual_income_period
+				when cp.min_annual_savings_income > 0 then cp.min_annual_savings_income
+				else 0::numeric end as value_income
+			from ourpension.contract_params cp
+			where cp.contract_id = c.id and cp.created_at < v_end_exclusive
+			order by cp.created_at desc
 			limit 1
-		) di on true
-		left join lateral (
-			select case when pc.period_start_date > date '1992-09-16'
-				then pc.period_start_date else pc.calculation_date end as period_start_date
-			from back_office.pension_calculation pc
-			join ourpension.npo_decision_payment_type ndpt on ndpt.code = pc.npo_decision_payment_type_code
-			join back_office.npo_decision_type ndt on ndt.id = pc.npo_decision_type_id
-			where not es.is_ul and pc.sharer_id = s.id and pc.calculation_date < v_end_exclusive
-				and ndpt.short_name in ('До исчерпания', 'Срочная', 'Пожизненная') and ndt.code = 'УСТН'
-			order by pc.calculation_date, pc.id
-			limit 1
-		) sdp on true
-		left join lateral (
-			select pc.period_end_date, ndpt.short_name
-			from back_office.pension_calculation pc
-			join ourpension.npo_decision_payment_type ndpt on ndpt.code = pc.npo_decision_payment_type_code
-			join back_office.npo_decision_type ndt on ndt.id = pc.npo_decision_type_id
-			where not es.is_ul and pc.sharer_id = s.id and pc.calculation_date < v_end_exclusive
-				and ndpt.short_name in ('До исчерпания', 'Срочная', 'Пожизненная')
-				and ndt.code in ('УСТН', 'КОРР')
-			order by pc.calculation_date desc, pc.id desc
-			limit 1
-		) edp on true
-		left join lateral (
-			select psh.status_date
-			from ourpension.payment_statuses_history psh
-			where not es.is_ul and psh.sharer_id = s.id and psh.status_id = 2
-				and psh.status_date < v_end_exclusive
-			order by psh.status_date desc
-			limit 1
-		) psh on true
-		left join lateral (
-			select csh.status_date
-			from ourpension.contract_statuses_history csh
-			where csh.contract_id = c.id and csh.code = 'IA0' and csh.status_date < v_end_exclusive
-			order by csh.status_date desc, csh.id desc
-			limit 1
-		) csh_close on true
-		left join lateral (
-			select ctr.name as closereason
-			from ourpension.termination_contract tc
-			join ourpension.termination t on t.id = tc.termination_id
-			left join ourpension.contract_termination_reason ctr on ctr.id = t.contract_termination_reason_id
-			where tc.contract_id = c.id and t.date < v_end_exclusive and csh_close.status_date is not null
-			order by t.date desc, t.id desc
-			limit 1
-		) term_res on true;
+		) ve on true;
 
-		create unique index on t_base_npo_stat (sharer_id);
-		create index on t_base_npo_stat (contract_id);
-		analyze t_base_npo_stat;
+		create unique index on t_base_npo_401 (sharer_id);
+		create index on t_base_npo_401 (contract_id);
+		analyze t_base_npo_401;
 
 		-- Непересекающиеся запросы к функции схем: ФЛ по sharer_ids, ЮЛ по contract_ids.
 		-- Один счет не передается одновременно двумя способами.
-		drop table if exists pg_temp.t_scheme_npo_stat;
-		create temp table t_scheme_npo_stat on commit drop as
+		drop table if exists pg_temp.t_scheme_npo_401;
+		create temp table t_scheme_npo_401 on commit drop as
 		with inputs as (
 			select false as is_ul, array_agg(sb.sharer_id)::integer[] as sharer_ids,
 				'{}'::integer[] as contract_ids
-			from t_base_npo_stat sb
+			from t_base_npo_401 sb
 			where not sb.is_ul
 			having count(*) > 0
 			union all
 			select true, '{}'::integer[], array_agg(distinct sb.contract_id)::integer[]
-			from t_base_npo_stat sb
+			from t_base_npo_401 sb
 			where sb.is_ul
 			having count(*) > 0
 		)
 		select distinct
 			sb.sharer_id,
-			coalesce(gps.scheme_contract_npo, 'БУД_Схема 1')::text as scheme_contract,
-			coalesce(gps.scheme_rule_name, 'Схема 1')::text as scheme_name,
-			coalesce(sb.portfolioinvest, gps.investment_portfolio_name)::text as portfolioinvest
+			coalesce(gps.scheme_contract_npo, 'БУД_Схема 1')::text as scheme_contract
 		from inputs inp
 		cross join lateral actuary.get_pension_scheme_for_report(
 			inp.sharer_ids, inp.contract_ids, p_start_date, p_end_date, 'NPO'
 		) gps
-		join t_base_npo_stat sb on sb.sharer_id = gps.sharer_id
+		join t_base_npo_401 sb on sb.sharer_id = gps.sharer_id
 			and sb.contract_id = gps.contract_id and sb.is_ul = inp.is_ul;
 
 		-- Одинаковые строки схлопнуты выше; разные схемы нельзя произвольно выбирать
 		-- через LIMIT 1: это скроет неоднозначность и исказит разбивку сумм.
 		if exists (
-			select 1 from t_scheme_npo_stat ps group by ps.sharer_id having count(*) > 1
+			select 1 from t_scheme_npo_401 ps group by ps.sharer_id having count(*) > 1
 		) then
 			raise exception 'get_pension_scheme_for_report returned different attributes for one sharer';
 		end if;
 
-		create unique index on t_scheme_npo_stat (sharer_id);
-		analyze t_scheme_npo_stat;
+		create unique index on t_scheme_npo_401 (sharer_id);
+		analyze t_scheme_npo_401;
+
+		-- 401 сохраняет одну строку на договор ЮЛ. Баланс договора не суммируется
+		-- повторно при нескольких счетах ЮЛ. Несовпадающие атрибуты не выбираются случайно.
+		drop table if exists pg_temp.t_contracts_npo_401;
+		create temp table t_contracts_npo_401 on commit drop as
+		select
+			sb.contract_id,
+			sb.contract_code_1c,
+			sb.code,
+			sb.contract_number,
+			sb.sign_date,
+			coalesce(ps.scheme_contract, 'БУД_Схема 1')::text as scheme_contract,
+			sb.class_sharer,
+			sb.value_income,
+			sb.respons,
+			case when count(*) = 1 then min(sb.sharer_code_1c) end as sharer_code_1c,
+			case when count(*) = 1 then min(sb.sharer_number) end as sharer_number
+		from t_base_npo_401 sb
+		left join t_scheme_npo_401 ps on ps.sharer_id = sb.sharer_id
+		group by sb.contract_id, sb.contract_code_1c, sb.code, sb.contract_number,
+			sb.sign_date, coalesce(ps.scheme_contract, 'БУД_Схема 1'), sb.class_sharer,
+			sb.value_income, sb.respons;
+
+		if exists (
+			select 1 from t_contracts_npo_401 cb group by cb.contract_id having count(*) > 1
+		) then
+			raise exception 'Different reporting attributes for UL accounts of one contract in report 401';
+		end if;
+
+		create unique index on t_contracts_npo_401 (contract_id);
+		analyze t_contracts_npo_401;
 
 		return query
-		with report_tx as materialized (
-			select
-				sb.sharer_id,
-				sb.is_ul,
-				tx.effective_date::date as tx_date,
-				tx.operation_code,
-				case when sb.is_ul then tx.credit_contract_id = sb.contract_id
-					else tx.credit_sharer_id = sb.sharer_id end as is_credit,
-				case when sb.is_ul then tx.debit_contract_id = sb.contract_id
-					else tx.debit_sharer_id = sb.sharer_id end as is_debit
-			from t_base_npo_stat sb
-			join t_tx_npo_stat tx on (
-				(sb.is_ul and (tx.credit_contract_id = sb.contract_id or tx.debit_contract_id = sb.contract_id))
-				or (not sb.is_ul and (tx.credit_sharer_id = sb.sharer_id or tx.debit_sharer_id = sb.sharer_id))
-			)
-			where tx.is_posted
-		), operation_dates as (
-			select
-				r.sharer_id,
-				min(r.tx_date) filter (
-					where r.is_credit and (
-						(r.is_ul and r.operation_code = 'DEPOSIT_ENROLLMENT')
-						or (not r.is_ul and r.operation_code in (
-							'DEPOSIT_ENROLLMENT', 'NPO_TARGET_CONTRIBUTIONS',
-							'REDISTRIBUTION', 'REDISTRIBUTION_FROM_JOINT_ACCOUNT', 'MANUAL_TEMPORARY'
-						))
-					)
-				) as inpaymentfirst_date,
-				max(r.tx_date) filter (
-					where r.tx_date >= p_start_date and r.is_debit and r.operation_code = 'PAYMENT_SUCCESSOR'
-				) as assigneepaydate,
-				max(r.tx_date) filter (
-					where r.tx_date >= p_start_date and r.is_debit
-						and r.operation_code in ('TRANSFER_TO_INSURED_FUND_RESERVE', 'TRANSFER_FROM_INSURED_FUND_RESERVE')
-				) as unusetransferdate,
-				max(r.tx_date) filter (
-					where r.tx_date >= p_start_date and r.is_debit
-						and r.operation_code in ('REDISTRIBUTION', 'REDISTRIBUTION_FROM_JOINT_ACCOUNT')
-				) as transferspsdate
-			from report_tx r
-			group by r.sharer_id
+		with fl_balances as (
+			select fs.contract_id, sum(bp.balance_end_raw) as balance_end
+			from t_fin_sharers_npo_401 fs
+			join t_balance_period_npo_401 bp on bp.owner_kind = 'S' and bp.owner_id = fs.sharer_id
+			where not fs.is_ul
+			group by fs.contract_id
+		), contract_flows as (
+			select ow.contract_id,
+				sum(case
+					when tx.credit_contract_id = tx.debit_contract_id then 0::numeric
+					when tx.credit_contract_id = ow.contract_id then tx.value
+					else -tx.value
+				end) as inpayment_value
+			from t_tx_npo_401 tx
+			cross join lateral (values
+				(tx.credit_contract_id),
+				(nullif(tx.debit_contract_id, tx.credit_contract_id))
+			) ow(contract_id)
+			where tx.is_posted and tx.effective_date >= p_start_date
+				and ow.contract_id is not null
+				and tx.operation_code in ('DEPOSIT_ENROLLMENT', 'NPO_TARGET_CONTRIBUTIONS', 'NPO_PENSION_CONTRIB_RETURN')
+			group by ow.contract_id
+		), payment_totals as (
+			-- На уровне договора одна проводка учитывается один раз.
+			-- Выплаты = пенсии + выкупные суммы + правопреемники ИПС - возвраты.
+			select ow.contract_id,
+				sum(case
+					when dfs.contract_id = ow.contract_id and tx.operation_code in (
+						'PAYMENT_PENSION', 'NPO_NDFL_NONSTATE_PENSION', 'NPO_WITHHOLDING_UNDER_WRIT_EXECUTION',
+						'PAYMENT_TERMINATED', 'NPO_NDFL_REDEMPTION'
+					) then tx.value
+					when cfs.contract_id = ow.contract_id and tx.operation_code in (
+						'NPO_RETURN_RPPO_PENSION_PAYMENT', 'NPO_RETURN_REDEMPTION_SUM', 'NPO_RETURN_NDFL_REDEMPTION'
+					) then -tx.value
+					when dfs.contract_id = ow.contract_id and dfs.is_ips
+						and tx.operation_code in ('PAYMENT_SUCCESSOR', 'NPO_NDFL_SUCCESSOR') then tx.value
+					when cfs.contract_id = ow.contract_id and cfs.is_ips
+						and tx.operation_code = 'NPO_RETURN_SUCCESSOR_PAYMENT' then -tx.value
+					else 0::numeric
+				end) as value_pay
+			from t_tx_npo_401 tx
+			left join t_fin_sharers_npo_401 cfs on cfs.sharer_id = tx.credit_sharer_id and not cfs.is_ul
+			left join t_fin_sharers_npo_401 dfs on dfs.sharer_id = tx.debit_sharer_id and not dfs.is_ul
+			cross join lateral (values
+				(cfs.contract_id),
+				(nullif(dfs.contract_id, cfs.contract_id))
+			) ow(contract_id)
+			where tx.is_posted and tx.effective_date >= p_start_date and ow.contract_id is not null
+			group by ow.contract_id
 		)
 		select
-			sb.contract_code_1c::integer as code_contract,
-			sb.sharer_code_1c::integer as code_sharer,
-			sb.code::integer,
-			sb.contract_number::text as selfnumber_contract,
-			sb.sharer_number::text as selfnumber_sharer,
-			sb.sign_date::date,
-			sb.effective_date::date,
-			sb.name_investor::text,
-			sb.birth_date::date,
-			sb.age::integer,
-			sb.sex::text,
-			sb.fund::text,
-			coalesce(ps.scheme_contract, 'БУД_Схема 1')::text as schema_contract,
-			coalesce(ps.scheme_name, 'Схема 1')::text as scheme_name,
-			coalesce(sb.portfolioinvest, ps.portfolioinvest)::text as portfolioinvest,
-			sb.registr_date::date,
-			sb.class_sharer_name::text as class_sharer,
-			od.inpaymentfirst_date::date,
-			od.assigneepaydate::date,
-			od.unusetransferdate::date,
-			od.transferspsdate::date,
-			sb.investor_sharer::integer,
-			sb.start_date_pension::date,
-			sb.period_pension::text,
-			sb.end_date_pension_period::date,
-			sb.suspend_pay_date::date,
-			-- В AF нет правила/кода статуса возобновления: исходный NULL сохранен.
-			null::date as suspend_repay_date,
-			sb.close_date::date,
-			sb.closereason::text,
-			sb.death_date::date,
-			sb.documentalivedate::date
-		from t_base_npo_stat sb
-		left join t_scheme_npo_stat ps on ps.sharer_id = sb.sharer_id
-		left join operation_dates od on od.sharer_id = sb.sharer_id
-		order by sb.contract_id, sb.sharer_id;
+			(row_number() over (order by cb.contract_id))::integer as nn,
+			cb.code::integer,
+			cb.sharer_number::text as selfnumber_sharer,
+			cb.contract_number::text as selfnumber_contract,
+			cb.sign_date::date,
+			cb.scheme_contract::text as schema_contract,
+			cb.class_sharer::integer,
+			null::integer as segment,
+			cb.value_income::numeric,
+			null::text as period_income,
+			coalesce(bp.balance_start_raw, 0)::numeric as balance_start_value,
+			coalesce(bp.balance_end_raw, 0)::numeric as balance_end_value,
+			-- Правило отдельного показателя отсутствует в AF; исходный NULL сохранен.
+			null::numeric as balance_end_value_sps,
+			(coalesce(bp.balance_end_raw, 0) + coalesce(fb.balance_end, 0))::numeric as sps_end_value,
+			0::numeric as balance_transfer,
+			cf.inpayment_value::numeric,
+			null::numeric as othertransfer_value,
+			coalesce(pt.value_pay, 0)::numeric as value_pay,
+			'Фондированная'::text as "CONDITION",
+			cb.respons::text,
+			'Отсутствует'::text as commitment,
+			cb.sharer_code_1c::integer as sharercode,
+			null::integer as recordnumber,
+			cb.contract_code_1c::integer as contractcode
+		from t_contracts_npo_401 cb
+		left join t_balance_period_npo_401 bp on bp.owner_kind = 'C' and bp.owner_id = cb.contract_id
+		left join fl_balances fb on fb.contract_id = cb.contract_id
+		left join contract_flows cf on cf.contract_id = cb.contract_id
+		left join payment_totals pt on pt.contract_id = cb.contract_id
+		order by cb.contract_id;
 
 	end;
 $function$;
