@@ -5,351 +5,249 @@ CREATE OR REPLACE FUNCTION actuary.get_cash_flow_move(is_group_by_fund boolean, 
  LANGUAGE plpgsql
 AS $function$
 
---Функция для интеграции с ДЖАФАР. Выполняет выгрузку движения ДС по фондам и типам операций из 1С 23.12.2025 av.kharchenko
 	declare
-	
-		v_sql_query text;	
-		v_mapping jsonb;
-	
-		v_credit_ids int[];
-		v_debit_ids int[];
-	
+		v_end_exclusive date;
 	begin
-		
-		if p_date_start is null or p_date_end is null then 
+		if p_date_start is null or p_date_end is null then
 			raise exception 'Input date period has NULL';
 		end if;
-	
-		with operation_mapping as (
+		if p_date_start > p_date_end then
+			raise exception 'p_date_start must not be greater than p_date_end';
+		end if;
+
+		v_end_exclusive := p_date_end + 1;
+
+		-- Дубли настройки не должны умножать обороты.
+		drop table if exists pg_temp.t_mapping_cash_flow_move;
+		create temp table t_mapping_cash_flow_move on commit drop as
+		select distinct
+			lower(m.direction) as direction,
+			lower(m.group_code) as group_code,
+			ot.id as operation_type_id
+		from actuary.register_operation_mapping m
+		join back_office.operation_type ot
+			on lower(ot.code) = lower(m.operation_type_code)
+		where m.service_type = p_service_type
+			and lower(m.direction) in ('debit', 'credit');
+
+		create index on t_mapping_cash_flow_move (operation_type_id, direction);
+		analyze t_mapping_cash_flow_move;
+
+		-- Договоры выбранного направления и фонда.
+		drop table if exists pg_temp.t_contracts_cash_flow_move;
+		create temp table t_contracts_cash_flow_move on commit drop as
+		select
+			c.id as contract_id,
+			c.code_1c as contract_code,
+			c.individual_id,
+			c.entity_id,
+			f.name_in_pfr
+		from ourpension.contract c
+		join ourpension.fund f on f.id = c.fund_id
+		where c.service_type = p_service_type
+			and (p_name_in_pfr is null or f.name_in_pfr = p_name_in_pfr);
+
+		create unique index on t_contracts_cash_flow_move (contract_id);
+		create index on t_contracts_cash_flow_move (individual_id);
+		analyze t_contracts_cash_flow_move;
+
+		drop table if exists pg_temp.t_sharers_cash_flow_move;
+		create temp table t_sharers_cash_flow_move on commit drop as
+		select
+			s.id as sharer_id,
+			s.contract_id,
+			s.individual_id,
+			s.code_1c as sharer_code
+		from ourpension.sharer s
+		join t_contracts_cash_flow_move c on c.contract_id = s.contract_id;
+
+		create unique index on t_sharers_cash_flow_move (sharer_id);
+		create index on t_sharers_cash_flow_move (contract_id);
+		create index on t_sharers_cash_flow_move (individual_id);
+		analyze t_sharers_cash_flow_move;
+
+		-- Один account_id в кэше независимо от количества договоров физлица.
+		drop table if exists pg_temp.t_accounts_cash_flow_move;
+		create temp table t_accounts_cash_flow_move on commit drop as
+		select
+			a.id as account_id,
+			a.owner_sharer_id,
+			a.owner_contract_id,
+			a.owner_individual_id
+		from back_office.account a
+		where exists (
+			select 1 from t_sharers_cash_flow_move s
+			where s.sharer_id = a.owner_sharer_id
+		)
+		or exists (
+			select 1 from t_contracts_cash_flow_move c
+			where c.contract_id = a.owner_contract_id
+		)
+		or exists (
+			select 1 from t_sharers_cash_flow_move s
+			where s.individual_id = a.owner_individual_id
+		)
+		or exists (
+			select 1 from t_contracts_cash_flow_move c
+			where c.individual_id = a.owner_individual_id
+		);
+
+		create unique index on t_accounts_cash_flow_move (account_id);
+		analyze t_accounts_cash_flow_move;
+
+		-- Единственное чтение исходных проводок для обеих сторон.
+		-- Фильтр утверждения не добавлен: в исходной функции его нет.
+		drop table if exists pg_temp.t_tx_cash_flow_move;
+		create temp table t_tx_cash_flow_move on commit drop as
+		select
+			t.id as transaction_id,
+			t.debit_account_id,
+			t.credit_account_id,
+			t.value,
+			o.operation_type_id
+		from back_office.transaction t
+		join back_office.operation o on o.id = t.operation_id
+		left join t_accounts_cash_flow_move da on da.account_id = t.debit_account_id
+		left join t_accounts_cash_flow_move ca on ca.account_id = t.credit_account_id
+		where t.effective_date >= p_date_start
+			and t.effective_date < v_end_exclusive
+			and (da.account_id is not null or ca.account_id is not null)
+			and exists (
+				select 1 from t_mapping_cash_flow_move m
+				where m.operation_type_id = o.operation_type_id
+			);
+
+		create unique index on t_tx_cash_flow_move (transaction_id);
+		analyze t_tx_cash_flow_move;
+
+		-- Явный владелец приоритетнее косвенной связи:
+		-- owner_sharer_id -> owner_contract_id -> owner_individual_id.
+		-- Личный счет физлица относится К КАЖДОМУ связанному участнику/договору.
+		-- UNION удаляет повтор одной и той же связи, но не разных участников.
+		drop table if exists pg_temp.t_targets_cash_flow_move;
+		create temp table t_targets_cash_flow_move on commit drop as
+		select
+			a.account_id,
+			s.contract_id,
+			s.sharer_id
+		from t_accounts_cash_flow_move a
+		join t_sharers_cash_flow_move s on s.sharer_id = a.owner_sharer_id
+
+		union
+
+		select
+			a.account_id,
+			c.contract_id,
+			s.sharer_id
+		from t_accounts_cash_flow_move a
+		join t_contracts_cash_flow_move c on c.contract_id = a.owner_contract_id
+		-- Счет договора ЮЛ связывается со счетами ЮЛ, а не с его участниками ФЛ.
+		-- У договора ФЛ используются его счета ФЛ. Без подходящего sharer
+		-- движение остается на договоре с code_sharer = NULL.
+		left join t_sharers_cash_flow_move s
+			on s.contract_id = c.contract_id
+			and (
+				(c.entity_id is not null and s.individual_id is null)
+				or (c.entity_id is null and s.individual_id is not null)
+			)
+		where a.owner_sharer_id is null
+
+		union
+
+		select
+			a.account_id,
+			s.contract_id,
+			s.sharer_id
+		from t_accounts_cash_flow_move a
+		join t_sharers_cash_flow_move s on s.individual_id = a.owner_individual_id
+		where a.owner_sharer_id is null
+			and a.owner_contract_id is null
+
+		union
+
+		select
+			a.account_id,
+			c.contract_id,
+			s.sharer_id
+		from t_accounts_cash_flow_move a
+		join t_contracts_cash_flow_move c on c.individual_id = a.owner_individual_id
+		left join t_sharers_cash_flow_move s
+			on s.contract_id = c.contract_id
+			and s.individual_id = a.owner_individual_id
+		where a.owner_sharer_id is null
+			and a.owner_contract_id is null;
+
+		create unique index on t_targets_cash_flow_move
+			(account_id, contract_id, sharer_id) nulls not distinct;
+		analyze t_targets_cash_flow_move;
+
+		return query
+		with movements as (
 			select
-				lower(m.direction) as direction,
-				lower(m.group_code) as group_code,
-				ot.id
-			from actuary.register_operation_mapping m
-			join back_office.operation_type ot 
-				on lower(ot.code) = lower(m.operation_type_code)
-			where m.service_type = p_service_type
+				case when is_group_by_fund then c.name_in_pfr::text else null::text end as fund,
+				c.contract_code,
+				s.sharer_code,
+				c.entity_id,
+				d.direction,
+				tx.operation_type_id,
+				tx.value
+			from t_tx_cash_flow_move tx
+			cross join lateral (values
+				('debit'::text, tx.debit_account_id),
+				('credit'::text, tx.credit_account_id)
+			) d(direction, account_id)
+			join t_targets_cash_flow_move a on a.account_id = d.account_id
+			join t_contracts_cash_flow_move c on c.contract_id = a.contract_id
+			left join t_sharers_cash_flow_move s on s.sharer_id = a.sharer_id
+		), mapped as (
+			select
+				mv.fund,
+				mv.contract_code,
+				mv.sharer_code,
+				mv.entity_id,
+				mv.direction,
+				m.group_code,
+				case
+					when mv.direction = 'debit' or m.group_code = 'transfer' then -mv.value
+					else mv.value
+				end as amount
+			from movements mv
+			join t_mapping_cash_flow_move m
+				on m.operation_type_id = mv.operation_type_id
+				and m.direction = mv.direction
 		)
 		select
-			jsonb_object_agg(
-				direction || '_' || group_code,
-				to_jsonb(ids) 
-			),
-			array_agg(distinct id)
-				filter(where direction= 'debit'),
-			array_agg(distinct id)
-				filter(where direction= 'credit')
-		into
-			v_mapping,
-			v_debit_ids,
-			v_credit_ids
-		from (
-			select
-				direction,
-				group_code,
-				array_agg(id order by id) as ids,
-				unnest(array_agg(id)) as id
-			from operation_mapping
-			group by direction, group_code
-		) s;
-		
-		
-	
-		v_sql_query = format(
-		$SQL$
-		with filtred_transactions_debit as (
-			select
-				f.name_in_pfr,			
-				c.code_1c,
-				s.code_1c as sharer_code,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS assignee,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS transfer,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS pensionPeriod,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS onePay,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS quarant,
-				SUM(case
-						when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS pensionAccum,
-				SUM(case
-						when c.entity_id is null and coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-							case 
-								when o.operation_type_id = any(array%s::int[]) 
-								then -t.value
-							end
-						else null
-				end) AS repeatPay
-			FROM back_office.transaction t
-			join back_office.operation o ON
-				o.id = t.operation_id 
-			JOIN back_office.account a ON
-				t.debit_account_id = a.id
-			JOIN ourpension.sharer s ON
-				a.owner_sharer_id = s.id
-			JOIN ourpension.contract c ON	
-				c.id = s.contract_id
-			JOIN ourpension.fund f ON
-				c.fund_id = f.id
-			WHERE t.effective_date BETWEEN %L AND %L
-				AND (%L IS NULL OR f.name_in_pfr = %L)
-				AND o.operation_type_id = any('%s'::int[])
-				AND c.service_type = %L
-			GROUP BY f.name_in_pfr,	c.code_1c, s.code_1c)
-			$SQL$,
-			coalesce(v_mapping -> 'debit_assignee', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_assignee', '[]'),
-			coalesce(v_mapping -> 'debit_transfer', '[]'::jsonb), 
-			coalesce(v_mapping ->> 'debit_transfer', '[]'), 
-			coalesce(v_mapping -> 'debit_pensionperiod', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_pensionperiod', '[]'),
-			coalesce(v_mapping -> 'debit_onepay', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_onepay', '[]'),
-			coalesce(v_mapping -> 'debit_quarant', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_quarant', '[]'),
-			coalesce(v_mapping -> 'debit_pensionaccum', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_pensionaccum', '[]'),
-			coalesce(v_mapping -> 'debit_repeatpay', '[]'::jsonb),
-			coalesce(v_mapping ->> 'debit_repeatpay', '[]'),
-			p_date_start,
-			p_date_end,
-			p_name_in_pfr,
-			p_name_in_pfr,
-			v_debit_ids,
-			p_service_type
-			);
-		
-			v_sql_query = v_sql_query || ',' || format(
-				$SQL$
-				filtred_transactions_credit AS (
-					SELECT
-						f.name_in_pfr,			
-						c.code_1c,
-						s.code_1c as sharer_code,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-								else null
-						end) AS investIncome,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-								else null
-						end) AS inpayment,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then -t.value
-									end
-								else null
-						end) AS transfer,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-								else null
-						end) AS pensionPeriod,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-								else null
-						end) AS onePay,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-							else null
-						end) AS returnPay,
-						SUM(case
-								when coalesce(jsonb_array_length('%s'::jsonb), 0) > 0 then
-									case 
-										when o.operation_type_id = any(array%s::int[]) 
-										then t.value
-									end
-							else null
-						end) AS returnInReserve
-					FROM back_office.transaction t
-					JOIN back_office.operation o ON
-						o.id = t.operation_id 
-					JOIN back_office.account a ON
-						t.credit_account_id = a.id
-					JOIN ourpension.sharer s ON
-						a.owner_sharer_id = s.id
-					JOIN ourpension.contract c ON	
-						c.id = s.contract_id
-					JOIN ourpension.fund f ON
-						c.fund_id = f.id
-					WHERE t.effective_date BETWEEN %L AND %L
-						AND (%L IS NULL OR f.name_in_pfr = %L)
-						AND o.operation_type_id = any('%s'::int[])
-						AND c.service_type = %L
-					GROUP BY f.name_in_pfr,	c.code_1c, s.code_1c
-				)
-				$SQL$,
-				coalesce(v_mapping -> 'credit_investincome', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_investincome', '[]'),
-				coalesce(v_mapping -> 'credit_inpayment', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_inpayment', '[]'),
-				coalesce(v_mapping -> 'credit_transfer', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_transfer', '[]'),
-				coalesce(v_mapping -> 'credit_pensionperiod', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_pensionperiod', '[]'),
-				coalesce(v_mapping -> 'credit_onepay', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_onepay', '[]'),
-				coalesce(v_mapping -> 'credit_returnpay', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_returnpay', '[]'),
-				coalesce(v_mapping -> 'credit_returninreserve', '[]'::jsonb),
-				coalesce(v_mapping ->> 'credit_returninreserve', '[]'),
-				p_date_start,
-				p_date_end,
-				p_name_in_pfr,
-				p_name_in_pfr,
-				v_credit_ids,
-				p_service_type
-				);
-		
-			v_sql_query = v_sql_query || ',
-			final_res AS (
-				SELECT 
-					ft.name_in_pfr,
-					ft.code_1c,
-					ft.sharer_code,
-					NULL::NUMERIC AS investIncome, 
-					NULL::NUMERIC AS inpayment, 
-					ft.assignee,
-					ft.transfer,
-					ft.onePay,
-					ft.quarant,
-					ft.pensionAccum,
-					ft.pensionPeriod,
-					NULL::NUMERIC AS returnPay,
-					ft.repeatPay,
-					NULL::NUMERIC AS returnInReserve
-				FROM filtred_transactions_debit ft';
-			
-			v_sql_query = v_sql_query || '
-				UNION ALL
-				SELECT 
-					ftc.name_in_pfr, 
-					ftc.code_1c,
-					ftc.sharer_code,
-					ftc.investIncome, 
-					ftc.inpayment, 
-					NULL::NUMERIC AS assignee,
-					ftc.transfer,
-					ftc.onePay,
-					NULL::NUMERIC AS quarant,
-					NULL::NUMERIC AS pensionAccum,
-					ftc.pensionPeriod,
-					ftc.returnPay,
-					NULL::NUMERIC AS repeatPay,
-					ftc.returnInReserve
-				FROM filtred_transactions_credit ftc';
-		
-		if is_group_by_fund then
-			v_sql_query = v_sql_query || ')' || '
-			SELECT
-				fr.name_in_pfr::TEXT AS fund_name,
-				fr.code_1c::INT4 AS CODE_CONTRACT,
-				fr.sharer_code as CODE_SHARER,
-				SUM(fr.investIncome)::NUMERIC(25,2) AS investIncome,
-				SUM(fr.inpayment)::NUMERIC(25,2) AS inpayment, 
-				SUM(fr.assignee)::NUMERIC(25,2) AS assignee, 
-				SUM(fr.transfer)::NUMERIC(25,2) AS transfer,
-				SUM(fr.onePay)::NUMERIC(25,2) AS onePay,
-				SUM(fr.quarant)::NUMERIC(25,2) AS quarant,
-				SUM(fr.pensionAccum)::NUMERIC(25,2) AS pensionAccum,
-				SUM(fr.pensionPeriod)::NUMERIC(25,2) AS pensionPeriod,
-				SUM(fr.returnPay)::NUMERIC(25,2) AS returnPay,
-				SUM(fr.repeatPay)::NUMERIC(25,2) AS repeatPay,
-				SUM(fr.returnInReserve)::NUMERIC(25,2) AS returnInReserve
-			FROM final_res fr
-			GROUP BY
-				fr.name_in_pfr,
-				fr.code_1c,
-				fr.sharer_code';
-		else
-			v_sql_query = v_sql_query || ')' || '
-			SELECT
-				null::TEXT AS fund_name,
-				fr.code_1c::INT4 AS CODE_CONTRACT,
-				fr.sharer_code as CODE_SHARER,
-				SUM(fr.investIncome)::NUMERIC(25,2) AS investIncome,
-				SUM(fr.inpayment)::NUMERIC(25,2) AS inpayment, 
-				SUM(fr.assignee)::NUMERIC(25,2) AS assignee, 
-				SUM(fr.transfer)::NUMERIC(25,2) AS transfer,
-				SUM(fr.onePay)::NUMERIC(25,2) AS onePay,
-				SUM(fr.quarant)::NUMERIC(25,2) AS quarant,
-				SUM(fr.pensionAccum)::NUMERIC(25,2) AS pensionAccum,
-				SUM(fr.pensionPeriod)::NUMERIC(25,2) AS pensionPeriod,
-				SUM(fr.returnPay)::NUMERIC(25,2) AS returnPay,
-				SUM(fr.repeatPay)::NUMERIC(25,2) AS repeatPay,
-				SUM(fr.returnInReserve)::NUMERIC(25,2) AS returnInReserve
-			FROM final_res fr
-			GROUP BY
-				fr.code_1c,
-				fr.sharer_code';
-		end if;
-	
-			raise notice '%', v_sql_query;
-		
-			return query execute v_sql_query;
-			
-	EXCEPTION WHEN OTHERS THEN
-		RAISE EXCEPTION 'ERROR: %', SQLERRM;
-	
-	END;
-$function$
-;
+			m.fund,
+			m.contract_code::integer,
+			m.sharer_code::integer,
+			sum(m.amount) filter (
+				where m.direction = 'credit' and m.group_code = 'investincome'
+			)::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'credit' and m.group_code = 'inpayment'
+			)::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'debit' and m.group_code = 'assignee'
+			)::numeric(25,2),
+			sum(m.amount) filter (where m.group_code = 'transfer')::numeric(25,2),
+			sum(m.amount) filter (where m.group_code = 'onepay')::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'debit' and m.group_code = 'quarant'
+			)::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'debit' and m.group_code = 'pensionaccum'
+			)::numeric(25,2),
+			sum(m.amount) filter (where m.group_code = 'pensionperiod')::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'credit' and m.group_code = 'returnpay'
+			)::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'debit' and m.group_code = 'repeatpay' and m.entity_id is null
+			)::numeric(25,2),
+			sum(m.amount) filter (
+				where m.direction = 'credit' and m.group_code = 'returninreserve'
+			)::numeric(25,2)
+		from mapped m
+		group by m.fund, m.contract_code, m.sharer_code;
+	end;
+$function$;
