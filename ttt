@@ -1,644 +1,623 @@
--- Установка: общая подготовка, затем три исходные функции.
-BEGIN;
+USE [asrm_msfo17]
+GO
+/****** Object:  StoredProcedure [class].[sp_Load]    Script Date: 09.07.2026 9:43:09 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+alter procedure [class].[sp_Load]	(
+                                                            	 @fundName varchar(150) = N'Будущее'
+                                                            	,@startDate date = '2020-01-01'
+                                                            	,@endDate date 
+                                                              ,@TableName varchar(150) = 'transactionOPSYear' 
+                                                              ,@type varchar(21) = N'Движение' 
+                                                              ,@fundOwner varchar(150)
+                                                              ,@cohort varchar(150)
+) AS
+BEGIN
+            set nocount on;
+          	declare @sql varchar(max);
+			declare @RemoteSql varchar(max);
 
--- Общая подготовка для трех функций отчета. Внешние сигнатуры не меняются.
--- Вызов всегда пересоздает кэш; данные между вызовами не переиспользуются.
-CREATE OR REPLACE FUNCTION actuary.prepare_moveandbalance_npo(
-	p_name_in_pfr text,
-	p_start_date date,
-	p_end_date date,
-	p_include_revenue boolean DEFAULT false
-)
- RETURNS void
- LANGUAGE plpgsql
-AS $function$
-	declare
-		v_end_exclusive date;
+          	set @startDate = coalesce(@startDate, cast(year(getdate()) as varchar(10)) + '-01-01');
+            -- Формировать данные на конец предыдущего месяца, если @endDate не задана
+            declare @endDateCalc date = dateAdd(day,-1,cast(concat('',year(getDate()) ,'-',month(getDate()),'-01') as date))  ;
+          	set @endDate = coalesce(@endDate, @endDateCalc);
+   
+            declare  @fundPrefix varchar(5) = (select [prefix] from [actuary].[fund]  where [name] = @fundName );
+
+			declare @pfrName nvarchar(255);
+
+			if @startDate < (select closePeriodDate from actuary.fund f where f.prefix = @fundPrefix)
+							begin
+								select @pfrName = npf360_code
+								from actuary.fund f
+								where f.prefix = @fundPrefix;
+							end;
+						else
+							begin
+								set @pfrName = null;
+							end;
+
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+if @TableName = 'transactionOPSYear' 
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------  
 	begin
-		if p_start_date is null or p_end_date is null then
-			raise exception 'Inputs dates is NULL';
-		end if;
-		if p_start_date > p_end_date then
-			raise exception 'p_start_date must not be greater than p_end_date';
-		end if;
-		v_end_exclusive := p_end_date + 1;
+		if @type = N'Движение' and @fundName = N'Будущее'
+			begin
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(selfnumber_contract as text) as selfnumber_contract,
+								cast(code_contract as integer) as code_contract, 
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typeDetail as text) as typeDetail,
+								cast(name_status as text) as name_status,
+								cast(fundowner as text) as fundowner
+							from actuary.get_load_detail_ops('
+								+ QUOTENAME(CONVERT(varchar(10), @startDate, 23), '''') + N', '
+								+ QUOTENAME(CONVERT(varchar(10), @endDate, 23), '''') + N', '
+								+N'NULL' + N', '
+								+ case
+									when @pfrName is null then N'NULL'
+									else N'''' + replace(@pfrName, N'''', N'''''') + N''''
+								end + N', '
+								+ case
+									when @cohort is null then N'NULL'
+									else N'''' + replace(@cohort, N'''', N'''''') + N''''
+								end + N'
+							) ';
 
-		-- ФЛ/ЮЛ определяется по участнику, тип счета — по sharer_params, как в AF.
-		-- Закрытый счет с движением может войти в отчет за период.
-		drop table if exists pg_temp.t_scope_npo_mb;
-		create temp table t_scope_npo_mb on commit drop as
-		select distinct
-			s.id as sharer_id,
-			s.contract_id,
-			s.individual_id,
-			s.number::text as selfnumber_sharer,
-			c.individual_id as contract_individual_id,
-			(c.entity_id is not null) as corporate_contract,
-			(s.individual_id is null) as is_ul,
-			f.name_in_pfr::text as fund,
-			case
-				when sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS') then 'СПС'
-				when sp.sharer_type in ('KIPS', 'IPS_P', 'IPS') then 'ИПС'
-			end::text as account_type
-		from ourpension.sharer s
-		join ourpension.contract c on c.id = s.contract_id
-		left join ourpension.fund f on f.id = c.fund_id
-		join ourpension.sharer_params sp on sp.sharer_id = s.id
-		where c.service_type = 'NPO'
-			and s.code_1c is not null
-			and (p_name_in_pfr is null or f.name_in_pfr = p_name_in_pfr)
-			and (
-				(s.individual_id is not null
-					and sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS', 'KIPS', 'IPS_P', 'IPS'))
-				or (s.individual_id is null
-					and c.entity_id is not null
-					and sp.sharer_type in ('SPS_U', 'SPS_P', 'SPS', 'KIPS'))
-			);
+					set @sql = N'
+						select
+							pg.yeartransaction,
+							pg.yeareffective,
+							pg.selfnumber_contract,
+							pg.code_contract,
+							pg.value,
+							pg.type,
+							pg.typeDetail,
+							pg.name_status,
+							pg.fundowner
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''') as pg';
+				end;
 
-		if exists (
-			select 1 from t_scope_npo_mb sc group by sc.sharer_id having count(*) > 1
-		) then
-			raise exception 'Conflicting sharer_params for one sharer in moveandbalance_npo';
-		end if;
-		create unique index on t_scope_npo_mb (sharer_id);
-		create index on t_scope_npo_mb (contract_id);
-		create index on t_scope_npo_mb (individual_id);
-		analyze t_scope_npo_mb;
+			if @type = N'Доход' and @fundName = N'Будущее'
+				begin
 
-		-- Одна строка на account.id, независимо от количества связанных участников.
-		drop table if exists pg_temp.t_accounts_npo_mb;
-		create temp table t_accounts_npo_mb on commit drop as
-		select
-			a.id as account_id,
-			a.owner_sharer_id,
-			a.owner_contract_id,
-			a.owner_individual_id
-		from back_office.account a
-		where exists (select 1 from t_scope_npo_mb sc where sc.sharer_id = a.owner_sharer_id)
-			or exists (select 1 from t_scope_npo_mb sc where sc.is_ul = sc.corporate_contract and sc.contract_id = a.owner_contract_id)
-			or exists (select 1 from t_scope_npo_mb sc where sc.individual_id = a.owner_individual_id);
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(selfnumber_contract as text) as selfnumber_contract,
+								cast(code_contract as integer) as code_contract, 
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(fundowner as text) as fundowner
+							from actuary.get_revenue_ops_year('
+								+ coalesce(N'''' +  replace(@fundOwner, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N', '
+								+ coalesce(N'''' +  replace(@cohort, N'''', N'''''') + N'''', N'NULL') + N'
+							) as pg ';
 
-		create unique index on t_accounts_npo_mb (account_id);
-		analyze t_accounts_npo_mb;
+					set @sql = N'
+						select
+							*
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''')';
+				end;
 
-		-- Привязка движений: явный участник -> договор -> физлицо.
-		-- Личный счет физлица отражается у каждого связанного участника,
-		-- согласно ранее согласованному правилу. Одна связь учитывается один раз.
-		drop table if exists pg_temp.t_targets_npo_mb;
-		create temp table t_targets_npo_mb on commit drop as
-		select a.account_id, sc.sharer_id
-		from t_accounts_npo_mb a
-		join t_scope_npo_mb sc on sc.sharer_id = a.owner_sharer_id
-		union
-		select a.account_id, sc.sharer_id
-		from t_accounts_npo_mb a
-		join t_scope_npo_mb sc on sc.is_ul = sc.corporate_contract and sc.contract_id = a.owner_contract_id
-		where a.owner_sharer_id is null
-		union
-		select a.account_id, sc.sharer_id
-		from t_accounts_npo_mb a
-		join t_scope_npo_mb sc on sc.individual_id = a.owner_individual_id
-		where a.owner_sharer_id is null and a.owner_contract_id is null;
+			 if @type = N'Остатки' and @fundName = N'Будущее' 
+				begin
 
-		create unique index on t_targets_npo_mb (account_id, sharer_id);
-		create index on t_targets_npo_mb (sharer_id);
-		analyze t_targets_npo_mb;
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(selfnumber_contract as text) as selfnumber_contract,
+								cast(code_contract as integer) as code_contract, 
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(fundowner as text) as fundowner
+							from actuary.get_balance_ops_year('
+								+ coalesce(N'''' +  replace(@fundOwner, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N', '
+								+ coalesce(N'''' +  replace(@cohort, N'''', N'''''') + N'''', N'NULL') + N'
+							) as pg ';
 
-		-- Единственное чтение transaction. Две стороны не соединяются
-		-- с многозначным списком владельцев до материализации проводки.
-		-- Для ИД дополнительно нужны ВСЕ 31 декабря, без границы p_end_date.
-		drop table if exists pg_temp.t_tx_npo_mb;
-		create temp table t_tx_npo_mb on commit drop as
-		select
-			t.id as transaction_id,
-			t.operation_id,
-			t.credit_account_id,
-			t.debit_account_id,
-			t.effective_date,
-			t.value,
-			ot.code::text as operation_code,
-			ot.name::text as typedetail,
-			ot.display_in_statement,
-			(o.approved is not null and o.deleted is null and o.revoked is null) as is_posted
-		from back_office.transaction t
-		left join back_office.operation o on o.id = t.operation_id
-		left join back_office.operation_type ot on ot.id = o.operation_type_id
-		where (
-			(t.effective_date >= p_start_date and t.effective_date < v_end_exclusive)
-			or (p_include_revenue
-				and extract(month from t.effective_date) = 12
-				and extract(day from t.effective_date) = 31
-				and ot.code in (
-					'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
-					'TRANSFER_TO_INSURED_FUND_RESERVE',
-					'NPO_MINIMUM_GUARANTEED_INVESTMENT_INCOME'
-				))
-			)
-			and (
-				exists (select 1 from t_targets_npo_mb a where a.account_id = t.credit_account_id)
-				or exists (select 1 from t_targets_npo_mb a where a.account_id = t.debit_account_id)
-			);
+					set @sql = N'
+						select
+							*
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''')';
+					end; 
 
-		create unique index on t_tx_npo_mb (transaction_id);
-		create index on t_tx_npo_mb (operation_id);
-		analyze t_tx_npo_mb;
+		if @fundName != N'Будущее'
+			begin
+			 set @sql =  
+                    case 
+                    when @fundOwner is not null and @cohort is not null
+                    then
+                            ' exec [project_xbrl].[class].[transactionOPSYear]  @startDate =  '
+                            + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                            + '  ,  @endDate = ' 
+                            +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                            +  ' , @type = '  
+                            +  char(39) + @type +  char(39) 
+                            + ' , @fund = ' 
+                            +  char(39) + @fundOwner +  char(39) 
+                            + ' , @cohort = ' 
+                            +  char(39) + @cohort +  char(39) 
 
-		drop table if exists pg_temp.t_sides_npo_mb;
-		create temp table t_sides_npo_mb on commit drop as
-		select tx.transaction_id, a.sharer_id, d.direction
-		from t_tx_npo_mb tx
-		cross join lateral (values
-			('credit'::text, tx.credit_account_id),
-			('debit'::text, tx.debit_account_id)
-		) d(direction, account_id)
-		join t_targets_npo_mb a on a.account_id = d.account_id;
+                    when @fundOwner is null and @cohort is not null
+                    then
+                            ' exec [project_xbrl].[class].[transactionOPSYear]  @startDate =  '
+                            + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                            + '  ,  @endDate = ' 
+                            +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                            +  ' , @type = '  
+                            +  char(39) + @type +  char(39) 
+                              + ' , @fund = null' 
+                            + ' , @cohort = ' 
+                            +  char(39) + @cohort +  char(39) 
 
-		create unique index on t_sides_npo_mb (transaction_id, sharer_id, direction);
-		create index on t_sides_npo_mb (sharer_id);
-		analyze t_sides_npo_mb;
+                    when @fundOwner is not null  and @cohort is null
+                    then
+                            ' exec [project_xbrl].[class].[transactionOPSYear]  @startDate =  '
+                            + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                            + '  ,  @endDate = ' 
+                            +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                            +  ' , @type = '  
+                            +  char(39) + @type +  char(39) 
+                            + ' , @fund = ' 
+                            +  char(39) + @fundOwner +  char(39) 
+                              + ' , @cohort = null' 
+                    
+                   when @fundOwner is null  and @cohort is null
+					then
+                              ' exec [project_xbrl].[class].[transactionOPSYear]  @startDate =  '
+                              + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                              + '  ,  @endDate = ' 
+                              +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                              +  ' , @type = '  
+                              +  char(39) + @type +  char(39) 
+                              + ' , @fund = null' 
+                              + ' , @cohort = null' 
+					end;
+             end;  
+end;
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+if @TableName = 'transactionNPOYear' 
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+   begin
 
-		-- Баланс: ФЛ — счет участника; ЮЛ — договор, как в AF.
-		-- Личные счета физлица не прибавляются к пенсионному балансу.
-		drop table if exists pg_temp.t_balance_npo_mb;
-		create temp table t_balance_npo_mb on commit drop as
-		select
-			a.account_id,
-			sum(b.total_credit - b.total_debit) filter (
-				where p_start_date - 1 between b.start_date and b.end_date
-			) as balance_start,
-			sum(b.total_credit - b.total_debit) filter (
-				where p_end_date between b.start_date and b.end_date
-			) as balance_end
-		from back_office.balance b
-		join t_accounts_npo_mb a on a.account_id = b.account_id
-		where (p_start_date - 1 between b.start_date and b.end_date
-			or p_end_date between b.start_date and b.end_date)
-			and (a.owner_sharer_id is not null or a.owner_contract_id is not null)
-		group by a.account_id;
+		if @type = N'Движение' and @fundName = N'Будущее' 
+			begin
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(account_type as text) as account_type,
+								cast(sharer_type as text) as sharer_type,
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(classsharer as text) as classsharer,
+								cast(scheme_contract as text) as scheme_contract,
+								cast(portfolioinvest as text) as portfolioinvest,
+								cast(accountmodel as text) as accountmodel,
+								cast(selfnumber_sharer as text) as code_sharer,
+								cast(yearcohort as integer) as yearcohort,
+								cast(scheme_contract_class3 as text) as scheme_contract_class3,
+								cast(portfolioinvest_class3 as text) as portfolioinvest_class3,
+								cast(classsharer_class3 as text) as classsharer_class3,
+								cast(fund as text) as fund,
+								cast(ordernumber as text) as ordernumber,
+								cast(orderdate as date) as orderdate
+							from actuary.get_moves_moveandbalance_npo('
+								+ coalesce(N'''' +  replace(@pfrName, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N', '
+								+ coalesce(N'''' +  replace(@cohort, N'''', N'''''') + N'''', N'NULL') + N'
+							) ';
 
-		create unique index on t_balance_npo_mb (account_id);
-		analyze t_balance_npo_mb;
+					set @sql = N'
+						select
+							 pg.yearTransaction,
+                             pg.yearEffective,
+                             pg.ACCOUNT_TYPE,
+                             pg.SHARER_TYPE,                                                    
+                             count(pg.CODE_SHARER) as countSharer,
+                             pg.VALUE,
+                             pg.type,
+                             pg.typeDetail,
+                             pg.NAME_STATUS,
+                             pg.classSharer,
+                             pg.SCHEME_CONTRACT,
+                             pg.portfolioInvest,
+                             pg.accountModel,  
+                             pg.CODE_SHARER,
+                             pg.yearCohort,
+							 pg.SCHEME_CONTRACT_class3,
+                             pg.portfolioInvest_class3,
+                             pg.classSharer_class3,
+                             pg.fund,
+                             pg.orderDate,
+                             pg.orderNumber
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''') as pg group by  pg.yearTransaction,
+                             pg.yearEffective,
+                             pg.ACCOUNT_TYPE,
+                             pg.SHARER_TYPE,
+							 pg.VALUE,
+                             pg.type,
+                             pg.typeDetail,
+                             pg.NAME_STATUS,
+                             pg.classSharer,
+                             pg.SCHEME_CONTRACT,
+                             pg.portfolioInvest,
+                             pg.accountModel,  
+                             pg.CODE_SHARER,
+                             pg.yearCohort,
+							 pg.SCHEME_CONTRACT_class3,
+                             pg.portfolioInvest_class3,
+                             pg.classSharer_class3,
+                             pg.fund,
+                             pg.orderDate,
+                             pg.orderNumber';
 
-		drop table if exists pg_temp.t_balance_period_npo_mb;
-		create temp table t_balance_period_npo_mb on commit drop as
-		with balance_targets as (
-			select a.account_id, sc.sharer_id
-			from t_accounts_npo_mb a
-			join t_scope_npo_mb sc on not sc.is_ul and sc.sharer_id = a.owner_sharer_id
-			union
-			select a.account_id, sc.sharer_id
-			from t_accounts_npo_mb a
-			join t_scope_npo_mb sc on sc.is_ul and sc.contract_id = a.owner_contract_id
-		)
-		select bt.sharer_id, sum(b.balance_start) as balance_start, sum(b.balance_end) as balance_end
-		from balance_targets bt
-		join t_balance_npo_mb b on b.account_id = bt.account_id
-		group by bt.sharer_id;
+			 end;
 
-		create unique index on t_balance_period_npo_mb (sharer_id);
-		analyze t_balance_period_npo_mb;
+		 if @type = N'Остатки' and @fundName = N'Будущее' 
 
-		-- Отбор именно отчета движений: ненулевой остаток на границах,
-		-- любая проводка в периоде или активность статуса (коды из AF).
-		-- Отрицательный остаток не обрезается до нуля перед отбором.
-		drop table if exists pg_temp.t_eligible_npo_mb;
-		create temp table t_eligible_npo_mb on commit drop as
-		select sc.sharer_id, sc.contract_id
-		from t_scope_npo_mb sc
-		left join t_balance_period_npo_mb bp on bp.sharer_id = sc.sharer_id
-		left join lateral (
-			select ssh.code
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = sc.sharer_id and ssh.status_date < p_start_date + 1
-			order by ssh.status_date desc, ssh.id desc
-			limit 1
-		) st on true
-		where coalesce(bp.balance_start, 0) <> 0
-			or coalesce(bp.balance_end, 0) <> 0
-			or exists (
-				select 1 from t_sides_npo_mb sd
-				join t_tx_npo_mb tx on tx.transaction_id = sd.transaction_id
-				where sd.sharer_id = sc.sharer_id
-					and tx.effective_date >= p_start_date and tx.effective_date < v_end_exclusive
-			)
-			or st.code in ('FA0', 'GA0', 'HA0')
-			or exists (
-				select 1 from ourpension.sharer_statuses_history ssh
-				where ssh.sharer_id = sc.sharer_id and ssh.code in ('FA0', 'GA0')
-					and ssh.status_date >= p_start_date and ssh.status_date < v_end_exclusive
-			);
+			 begin
+				
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(account_type as text) as account_type,
+								cast(sharer_type as text) as sharer_type,
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(classsharer as text) as classsharer,
+								cast(scheme_contract as text) as scheme_contract,
+								cast(portfolioinvest as text) as portfolioinvest,
+								cast(accountmodel as text) as accountmodel,
+								cast(selfnumber_sharer as text) as code_sharer,
+								cast(yearcohort as integer) as yearcohort,
+								cast(scheme_contract_class3 as text) as scheme_contract_class3,
+								cast(portfolioinvest_class3 as text) as portfolioinvest_class3,
+								cast(classsharer_class3 as text) as classsharer_class3,
+								cast(fund as text) as fund,
+								cast(ordernumber as text) as ordernumber,
+								cast(orderdate as date) as orderdate
+							from actuary.get_balance_moveandbalance_npo('
+								+ coalesce(N'''' +  replace(@pfrName, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N', '
+								+ coalesce(N'''' +  replace(@cohort, N'''', N'''''') + N'''', N'NULL') + N'
+							)';
 
-		create unique index on t_eligible_npo_mb (sharer_id);
-		create index on t_eligible_npo_mb (contract_id);
-		analyze t_eligible_npo_mb;
+					set @sql = N'
+						select
+							 pg.yearTransaction,
+                             pg.yearEffective,
+                             pg.ACCOUNT_TYPE,
+                             pg.SHARER_TYPE,                                                    
+                             count(pg.CODE_SHARER) as countSharer,
+                             pg.VALUE,
+                             pg.type,
+                             pg.typeDetail,
+                             pg.NAME_STATUS,
+                             pg.classSharer,
+                             pg.SCHEME_CONTRACT,
+                             pg.portfolioInvest,
+                             pg.accountModel,  
+                             pg.CODE_SHARER,
+                             pg.yearCohort,
+							 pg.SCHEME_CONTRACT_class3,
+                             pg.portfolioInvest_class3,
+                             pg.classSharer_class3,
+                             pg.fund,
+                             pg.orderDate,
+                             pg.orderNumber
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''') as pg group by  pg.yearTransaction,
+                             pg.yearEffective,
+                             pg.ACCOUNT_TYPE,
+                             pg.SHARER_TYPE,
+							 pg.VALUE,
+                             pg.type,
+                             pg.typeDetail,
+                             pg.NAME_STATUS,
+                             pg.classSharer,
+                             pg.SCHEME_CONTRACT,
+                             pg.portfolioInvest,
+                             pg.accountModel,  
+                             pg.CODE_SHARER,
+                             pg.yearCohort,
+							 pg.SCHEME_CONTRACT_class3,
+                             pg.portfolioInvest_class3,
+                             pg.classSharer_class3,
+                             pg.fund,
+                             pg.orderDate,
+                             pg.orderNumber';
 
-		-- Для класса 3 нужны также другие счета выбранного договора,
-		-- даже когда они сами не прошли финансовый отбор.
-		drop table if exists pg_temp.t_attrs_npo_mb;
-		create temp table t_attrs_npo_mb on commit drop as
-		select
-			sc.*,
-			st.code as status_code,
-			case
-				when st.code in ('FA0', 'GA0') then '2. Действует'
-				when st.code = 'HA0' then '3. ПериодВыплат'
-				when st.code in ('IA0', 'JA0') then '5. Закрыт'
-			end::text as name_status,
-			extract(year from eff.status_date)::integer as yeareffective,
-			sign.status_date::date as sign_date,
-			case when cl.name = 'Инвестиционный' then 'инвестиционный' else 'страховой' end::text as classsharer,
-			(cl.name = 'Страховой') as is_explicit_insurance,
-			pen.short_name::text as pension_type,
-			first_pen.period_start_date::date as pension_start_date,
-			am.accountmodel,
-			pis.portfolioinvest::text
-		from t_scope_npo_mb sc
-		left join lateral (
-			select ssh.code
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = sc.sharer_id and ssh.status_date < v_end_exclusive
-			order by ssh.status_date desc, ssh.id desc limit 1
-		) st on true
-		left join lateral (
-			select ssh.status_date
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = sc.sharer_id and ssh.id = 1
-				and ssh.status_date < v_end_exclusive
-			order by ssh.status_date limit 1
-		) eff on true
-		left join lateral (
-			select csh.status_date
-			from ourpension.contract_statuses_history csh
-			where csh.contract_id = sc.contract_id and csh.id = 1
-				and csh.status_date < v_end_exclusive
-			order by csh.status_date limit 1
-		) sign on true
-		left join lateral (
-			select cc.name
-			from ourpension.sharer_class_history sch
-			join ourpension.contract_classes cc on cc.id = sch.class_id
-			where sch.sharer_id = sc.sharer_id and sch.begin_date < v_end_exclusive
-			order by sch.begin_date desc, sch.class_id desc limit 1
-		) cl on true
-		left join lateral (
-			select vm.label::text as accountmodel
-			from ourpension.contract_models_history cmh
-			join ourpension.voc_contract_models vm on vm.id = cmh.model_id
-			where cmh.contract_id = sc.contract_id
-				and cmh.start_date <= p_end_date
-				and (cmh.end_date is null or cmh.end_date >= p_end_date)
-			order by cmh.start_date desc, cmh.model_id desc
-			limit 1
-		) am on true
-		left join lateral (
-			select ndpt.short_name
-			from back_office.pension_calculation pc
-			join ourpension.npo_decision_payment_type ndpt on ndpt.code = pc.npo_decision_payment_type_code
-			join back_office.npo_decision_type ndt on ndt.id = pc.npo_decision_type_id
-			where pc.sharer_id = sc.sharer_id and pc.calculation_date < v_end_exclusive
-				and ndt.code in ('УСТН', 'КОРР')
-				and ndpt.short_name in ('До исчерпания', 'Срочная', 'Пожизненная')
-			order by pc.calculation_date desc, pc.id desc limit 1
-		) pen on true
-		left join lateral (
-			select case when pc.period_start_date > date '1992-09-16'
-				then pc.period_start_date else pc.calculation_date end as period_start_date
-			from back_office.pension_calculation pc
-			join ourpension.npo_decision_payment_type ndpt on ndpt.code = pc.npo_decision_payment_type_code
-			join back_office.npo_decision_type ndt on ndt.id = pc.npo_decision_type_id
-			where pc.sharer_id = sc.sharer_id and pc.calculation_date < v_end_exclusive
-				and ndt.code = 'УСТН'
-				and ndpt.short_name in ('До исчерпания', 'Срочная', 'Пожизненная')
-			order by pc.calculation_date, pc.id limit 1
-		) first_pen on true
-		left join lateral (
-			select his.name as portfolioinvest
-			from ourpension.invest_strategy_history_sharer ishs
-			join prod_line.hb_invest_strategy his on his.id = ishs.strategy_id
-			where ishs.sharer_id = sc.sharer_id and ishs.begin_date < v_end_exclusive
-				and (ishs.end_date is null or ishs.end_date > p_end_date)
-			order by ishs.begin_date desc, ishs.id desc limit 1
-		) pis on true
-		where exists (select 1 from t_eligible_npo_mb es where es.contract_id = sc.contract_id);
+			 end;
 
-		create unique index on t_attrs_npo_mb (sharer_id);
-		analyze t_attrs_npo_mb;
+	   
+	   if @fundName != N'Будущее'
+		begin
 
-		-- Снимок схем на конец периода, как registrSharerDate(@endDate) в MS SQL.
-		-- Массивы ФЛ/ЮЛ не пересекаются; два пустых массива не передаются.
-		drop table if exists pg_temp.t_scheme_npo_mb;
-		create temp table t_scheme_npo_mb on commit drop as
-		with inputs as (
-			select false as is_ul, array_agg(a.sharer_id)::integer[] as sharer_ids,
-				'{}'::integer[] as contract_ids
-			from t_attrs_npo_mb a where not a.is_ul having count(*) > 0
-			union all
-			select true, '{}'::integer[], array_agg(distinct a.contract_id)::integer[]
-			from t_attrs_npo_mb a where a.is_ul having count(*) > 0
-		)
-		select distinct
-			a.sharer_id,
-			coalesce(gps.scheme_contract_npo, 'БУД_Схема 1')::text as scheme_contract,
-			coalesce(gps.scheme_rule_name, 'Схема 1')::text as scheme_rule_name,
-			coalesce(a.portfolioinvest, gps.investment_portfolio_name)::text as portfolioinvest
-		from inputs inp
-		cross join lateral actuary.get_pension_scheme_for_report(
-			inp.sharer_ids, inp.contract_ids, p_end_date, p_end_date, 'NPO'
-		) gps
-		join t_attrs_npo_mb a on a.sharer_id = gps.sharer_id
-			and a.contract_id = gps.contract_id and a.is_ul = inp.is_ul;
-
-		if exists (
-			select 1 from t_scheme_npo_mb ps group by ps.sharer_id having count(*) > 1
-		) then
-			raise exception 'Different pension scheme attributes for one sharer at report end';
-		end if;
-		create unique index on t_scheme_npo_mb (sharer_id);
-		analyze t_scheme_npo_mb;
-
-		drop table if exists pg_temp.t_report_npo_mb;
-		create temp table t_report_npo_mb on commit drop as
-		with enriched as materialized (
-			select a.*,
-				coalesce(ps.scheme_contract, 'БУД_Схема 1') as scheme_contract,
-				coalesce(a.portfolioinvest, ps.portfolioinvest) as resolved_portfolio,
-				-- Допускаются префикс фонда, знак № и пробелы: БУД_Схема №6.
-				(coalesce(ps.scheme_rule_name, '') ~* 'схема[[:space:]№]*6([^0-9]|$)'
-					or coalesce(ps.scheme_contract, '') ~* 'схема[[:space:]№]*6([^0-9]|$)') as is_scheme6
-			from t_attrs_npo_mb a
-			left join t_scheme_npo_mb ps on ps.sharer_id = a.sharer_id
-		), contract_class3 as (
-			select a.contract_id,
-				max(a.scheme_contract) filter (where a.is_ul and a.account_type = 'СПС') as scheme_contract,
-				max(a.resolved_portfolio) filter (where a.is_ul and a.account_type = 'СПС') as portfolioinvest,
-				case
-					when bool_or(coalesce(a.is_explicit_insurance, false)) filter (
-						where not a.is_ul and a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-					) then 'страховой'
-					when count(*) filter (
-						where not a.is_ul and a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-					) > 0 then 'инвестиционный'
-				end as classsharer
-			from enriched a group by a.contract_id
-		)
-		select
-			a.pension_type,
-			a.selfnumber_sharer,
-			a.yeareffective,
-			a.account_type,
-			case when a.is_ul then 'ЮЛ' else 'ФЛ' end::text as sharer_type,
-			a.name_status,
-			a.classsharer,
-			a.scheme_contract::text,
-			a.resolved_portfolio::text as portfolioinvest,
-			case when a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-				and not a.is_scheme6 then cc.scheme_contract end::text as scheme_contract_class3,
-			case when a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-				and not a.is_scheme6 then cc.portfolioinvest end::text as portfolioinvest_class3,
-			case when a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-				and not a.is_scheme6 then cc.classsharer end::text as classsharer_class3,
-			a.accountmodel,
-			case
-				when a.account_type = 'СПС' and a.status_code in ('FA0', 'GA0', 'HA0')
-					and not a.is_scheme6 then extract(year from a.sign_date)::integer
-				when a.account_type = 'ИПС' and a.status_code = 'HA0'
-					and not a.is_scheme6 then extract(year from coalesce(a.pension_start_date, date '1900-01-01'))::integer
-				else a.yeareffective
-			end as yearcohort,
-			a.fund,
-			a.sharer_id,
-			a.contract_individual_id,
-			a.contract_id
-		from enriched a
-		join t_eligible_npo_mb es on es.sharer_id = a.sharer_id
-		left join contract_class3 cc on cc.contract_id = a.contract_id;
-
-		create unique index on t_report_npo_mb (sharer_id);
-		analyze t_report_npo_mb;
+			 set @sql =  
+                    case 
+                    when @fundOwner is not null 
+                    then
+                            ' exec [project_xbrl].[class].[transactionNPOYear]  @startDate =  '
+                            + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                            + '  ,  @endDate = ' 
+                            +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                            +  ' , @type = '  
+                            +  char(39) + @type +  char(39) 
+                            + ' , @fund = ' 
+                            +  char(39) + @fundOwner +  char(39) 
+                    else 
+                              ' exec [project_xbrl].[class].[transactionNPOYear]  @startDate =  '
+                              + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                              + '  ,  @endDate = ' 
+                              +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                              +  ' , @type = '  
+                              +  char(39) + @type +  char(39) 
+                              + ' , @fund = null' 
+					end;
+                    
+			end;
 	end;
-$function$;
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+             if @TableName = 'moveAndBalanceNPO' 
+   -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+   begin
 
--- Установить после actuary.prepare_moveandbalance_npo(text, date, date, boolean).
-CREATE OR REPLACE FUNCTION actuary.get_listsharer_moveandbalance_npo(p_name_in_pfr text, p_start_date date, p_end_date date)
- RETURNS TABLE(pension_type text, selfnumber_sharer text, yeareffective integer, account_type text, sharer_type text, name_status text, classsharer text, scheme_contract text, portfolioinvest text, scheme_contract_class3 text, portfolioinvest_class3 text, classsharer_class3 text, accountmodel text, yearcohort integer, fund text, sharer_id integer)
- LANGUAGE plpgsql
-AS $function$
-	begin
-		perform actuary.prepare_moveandbalance_npo(p_name_in_pfr, p_start_date, p_end_date, false);
+		if @type = N'Движение' and @fundName = N'Будущее' 
+			begin
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(account_type as text) as account_type,
+								cast(account_type as text) as sharer_type,
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(classsharer as text) as classsharer,
+								cast(scheme_contract as text) as scheme_contract,
+								cast(portfolioinvest as text) as portfolioinvest,
+								cast(accountmodel as text) as accountmodel,
+								cast(selfnumber_sharer as text) as code_sharer,
+								cast(yearcohort as integer) as yearcohort,
+								cast(scheme_contract_class3 as text) as scheme_contract_class3,
+								cast(portfolioinvest_class3 as text) as portfolioinvest_class3,
+								cast(classsharer_class3 as text) as classsharer_class3,
+								cast(fund as text) as fund,
+								cast(ordernumber as text) as ordernumber,
+								cast(orderdate as date) as orderdate
+							from actuary.get_moves_moveandbalance_npo('
+								+ coalesce(N'''' +  replace(@pfrName, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N', '
+								+ coalesce(N'''' +  replace(@cohort, N'''', N'''''') + N'''', N'NULL') + N'
+							) as pg ';
 
-		return query
-		select
-			b.pension_type::text,
-			b.selfnumber_sharer::text,
-			b.yeareffective::integer,
-			b.account_type::text,
-			b.sharer_type::text,
-			b.name_status::text,
-			b.classsharer::text,
-			b.scheme_contract::text,
-			b.portfolioinvest::text,
-			b.scheme_contract_class3::text,
-			b.portfolioinvest_class3::text,
-			b.classsharer_class3::text,
-			b.accountmodel::text,
-			b.yearcohort::integer,
-			b.fund::text,
-			b.sharer_id::integer
-		from pg_temp.t_report_npo_mb b;
-	end;
-$function$;
+					set @sql = N'
+						select
+							*
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''')';
 
--- Установить после actuary.prepare_moveandbalance_npo(text, date, date, boolean).
-CREATE OR REPLACE FUNCTION actuary.get_moves_moveandbalance_npo(p_name_in_pfr text, p_start_date date, p_end_date date, p_cohort text)
- RETURNS TABLE(yeartransaction integer, yeareffective integer, account_type text, sharer_type text, value numeric, type text, typedetail text, name_status text, classsharer text, scheme_contract text, portfolioinvest text, accountmodel text, selfnumber_sharer text, yearcohort integer, scheme_contract_class3 text, portfolioinvest_class3 text, classsharer_class3 text, fund text, ordernumber text, orderdate date)
- LANGUAGE plpgsql
-AS $function$
-	begin
-		perform actuary.prepare_moveandbalance_npo(p_name_in_pfr, p_start_date, p_end_date, false);
+			 end;
 
-		-- Классификация из AF. Один код участвует только в одной группе.
-		-- MANUAL_TEMPORARY остается в группе 6: без признака исходной операции
-		-- невозможно отделить слияние 7/29 от восстановления АБ 18.
-		drop table if exists pg_temp.t_movements_npo_mb;
-		create temp table t_movements_npo_mb on commit drop as
-		select
-			sd.sharer_id,
-			tx.operation_id,
-			sd.direction,
-			case when sd.direction = 'debit' then b.contract_individual_id end as document_recipient_id,
-			extract(year from tx.effective_date)::integer as yeartransaction,
-			case
-				when m.kind in ('pension', 'pension_return') and b.sharer_type = 'ЮЛ' then 0::numeric
-				when m.kind = 'pension' then
-					case when sd.direction = 'debit' then -tx.value else 0::numeric end
-				when m.kind = 'pension_return' then
-					case when sd.direction = 'credit' then tx.value else 0::numeric end
-				when sd.direction = 'credit' then tx.value
-				else -tx.value
-			end::numeric as amount,
-			case
-				when m.kind in ('deposit', 'deposit_return') then '1. Взносы'
-				when m.kind in ('pension', 'pension_return') then
-					case
-						when b.pension_type = 'Пожизненная' then '2.1 Выплата пенсии. Пожизненная'
-						when b.pension_type in ('До исчерпания', 'Срочная') then '2.2 Выплата пенсии. Срочная'
-						else '2.3 Выплата пенсии'
-					end
-				when m.kind in ('redemption_payment', 'redemption_tax', 'redemption_return') then '3. Выплата выкупной суммы'
-				when m.kind in ('successor', 'successor_return') then '4. Выплаты правопреемникам'
-				when m.kind = 'income' then '5. ИД'
-				when m.kind in ('merge', 'reserve') then '6. Сумма переводов'
-				when m.kind = 'redistribution' then '7. Иные переводы'
-			end::text as type,
-			tx.typedetail
-		from pg_temp.t_tx_npo_mb tx
-		join pg_temp.t_sides_npo_mb sd on sd.transaction_id = tx.transaction_id
-		join pg_temp.t_report_npo_mb b on b.sharer_id = sd.sharer_id
-		join (values
-			('DEPOSIT_ENROLLMENT',                       'deposit'),
-			('NPO_TARGET_CONTRIBUTIONS',                 'deposit'),
-			('NPO_PENSION_CONTRIB_RETURN',               'deposit_return'),
-			('PAYMENT_PENSION',                          'pension'),
-			('NPO_NDFL_NONSTATE_PENSION',                 'pension'),
-			('NPO_WITHHOLDING_UNDER_WRIT_EXECUTION',      'pension'),
-			('NPO_RETURN_RPPO_PENSION_PAYMENT',           'pension_return'),
-			('PAYMENT_TERMINATED',                       'redemption_payment'),
-			('NPO_NDFL_REDEMPTION',                      'redemption_tax'),
-			('NPO_RETURN_REDEMPTION_SUM',                 'redemption_return'),
-			('NPO_RETURN_NDFL_REDEMPTION',                'redemption_return'),
-			('PAYMENT_SUCCESSOR',                        'successor'),
-			('NPO_NDFL_SUCCESSOR',                       'successor'),
-			('NPO_RETURN_SUCCESSOR_PAYMENT',             'successor_return'),
-			('PENSION_INVESTMENT_REVENUE_ENROLLMENT_PR',  'income'),
-			('TRANSFER_TO_INSURED_FUND_RESERVE',          'reserve'),
-			('TRANSFER_FROM_INSURED_FUND_RESERVE',        'reserve'),
-			('MANUAL_TEMPORARY',                         'merge'),
-			('REDISTRIBUTION',                           'redistribution'),
-			('REDISTRIBUTION_FROM_JOINT_ACCOUNT',         'redistribution')
-		) m(operation_code, kind) on m.operation_code = tx.operation_code
-		where tx.is_posted and tx.display_in_statement is true
-			and tx.effective_date >= p_start_date and tx.effective_date < p_end_date + 1
-			and (p_cohort is null or concat('S_0000_0000_VFA_0_', b.yeareffective::text) = p_cohort);
+			 if @type = N'Доход'  and @fundName = N'Будущее' 
 
-		create index on t_movements_npo_mb (sharer_id);
-		analyze t_movements_npo_mb;
+			 begin
 
-		-- Несколько поручений одной операции не умножают сумму проводки.
-		-- Номера выводятся списком; дата — только если она едина для всех поручений.
-		drop table if exists pg_temp.t_documents_npo_mb;
-		create temp table t_documents_npo_mb on commit drop as
-		with keys as (
-			select distinct m.operation_id, m.direction, m.document_recipient_id
-			from t_movements_npo_mb m
-		)
-		select k.*, docs.ordernumber, docs.orderdate
-		from keys k
-		left join lateral (
-			select
-				string_agg(distinct d.number, ', ' order by d.number)::text as ordernumber,
-				case when count(distinct d.date) = 1 and count(*) = count(d.date)
-					then min(d.date) end::date as orderdate
-			from (
-				select io.number::text as number, io.date::date as date
-				from back_office.incoming_order_operation ioo
-				join back_office.incoming_order io on io.id = ioo.incoming_order_id
-				where k.direction = 'credit' and ioo.operation_id = k.operation_id
-				union all
-				select oo.number::text, oo.date::date
-				from back_office.outgoing_order_operation ooo
-				join back_office.outgoing_order oo on oo.id = ooo.outgoing_order_id
-				where k.direction = 'debit' and ooo.operation_id = k.operation_id
-					and oo.recipient_individual_id = k.document_recipient_id
-			) d
-		) docs on true;
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(account_type as text) as account_type,
+								cast(account_type as text) as sharer_type,
+								cast(countsharer as integer) as countsharer,
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(classsharer as text) as classsharer,
+								cast(scheme_contract as text) as scheme_contract,
+								cast(portfolioinvest as text) as portfolioinvest,
+								cast(accountmodel as text) as accountmodel,
+								cast(selfnumber_sharer as text) as code_sharer,
+								cast(yearcohort as integer) as yearcohort,
+								cast(scheme_contract_class3 as text) as scheme_contract_class3,
+								cast(portfolioinvest_class3 as text) as portfolioinvest_class3,
+								cast(classsharer_class3 as text) as classsharer_class3,
+								cast(fund as text) as fund,
+								cast(orderdate as date) as orderdate,
+								cast(ordernumber as text) as ordernumber
+							from actuary.get_revenue_moveandbalance_npo('
+								+ coalesce(N'''' +  replace(@pfrName, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N'
+							) as pg ';
 
-		create unique index on t_documents_npo_mb (operation_id, direction, document_recipient_id) nulls not distinct;
-		analyze t_documents_npo_mb;
+					set @sql = N'
+						select
+							*
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''')';
+			 end;
 
-		return query
-		select
-			m.yeartransaction::integer,
-			b.yeareffective::integer,
-			b.account_type::text,
-			b.sharer_type::text,
-			sum(m.amount)::numeric,
-			m.type::text,
-			m.typedetail::text,
-			b.name_status::text,
-			b.classsharer::text,
-			b.scheme_contract::text,
-			b.portfolioinvest::text,
-			b.accountmodel::text,
-			b.selfnumber_sharer::text,
-			b.yearcohort::integer,
-			b.scheme_contract_class3::text,
-			b.portfolioinvest_class3::text,
-			b.classsharer_class3::text,
-			b.fund::text,
-			d.ordernumber::text,
-			d.orderdate::date
-		from pg_temp.t_report_npo_mb b
-		left join pg_temp.t_movements_npo_mb m on m.sharer_id = b.sharer_id
-		left join pg_temp.t_documents_npo_mb d on d.operation_id = m.operation_id
-			and d.direction = m.direction
-			and d.document_recipient_id is not distinct from m.document_recipient_id
-		where p_cohort is null or concat('S_0000_0000_VFA_0_', b.yeareffective::text) = p_cohort
-		group by 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20;
-	end;
-$function$;
+			 if @type = N'Остатки'  and @fundName = N'Будущее' 
 
--- Установить после actuary.prepare_moveandbalance_npo(text, date, date, boolean).
-CREATE OR REPLACE FUNCTION actuary.get_revenue_moveandbalance_npo(p_name_in_pfr text, p_start_date date, p_end_date date)
- RETURNS TABLE(yeartransaction integer, yeareffective integer, account_type text, sharer_type text, countsharer integer, value numeric, type text, typedetail text, name_status text, classsharer text, scheme_contract text, portfolioinvest text, accountmodel text, selfnumber_sharer text, yearcohort integer, scheme_contract_class3 text, portfolioinvest_class3 text, classsharer_class3 text, fund text, orderdate date, ordernumber text)
- LANGUAGE plpgsql
-AS $function$
-	begin
-		perform actuary.prepare_moveandbalance_npo(p_name_in_pfr, p_start_date, p_end_date, true);
+			 begin
 
-		return query
-		with revenue as (
-			select sd.sharer_id, extract(year from tx.effective_date)::integer as yeartransaction,
-				tx.value, tx.typedetail
-			from pg_temp.t_tx_npo_mb tx
-			join pg_temp.t_sides_npo_mb sd on sd.transaction_id = tx.transaction_id
-			where sd.direction = 'credit'
-				and tx.is_posted and tx.display_in_statement is true
-				-- Исходная семантика: ВСЕ годы, только 31 декабря.
-				-- p_start_date / p_end_date здесь намеренно не ограничивают ИД.
-				and extract(month from tx.effective_date) = 12
-				and extract(day from tx.effective_date) = 31
-				and tx.operation_code in (
-					'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
-					'TRANSFER_TO_INSURED_FUND_RESERVE',
-					'NPO_MINIMUM_GUARANTEED_INVESTMENT_INCOME'
-				)
-		)
-		select
-			r.yeartransaction::integer,
-			b.yeareffective::integer,
-			b.account_type::text,
-			b.sharer_type::text,
-			count(distinct b.sharer_id)::integer,
-			sum(r.value)::numeric,
-			'ИД'::text,
-			r.typedetail::text,
-			b.name_status::text,
-			b.classsharer::text,
-			b.scheme_contract::text,
-			b.portfolioinvest::text,
-			b.accountmodel::text,
-			b.selfnumber_sharer::text,
-			b.yearcohort::integer,
-			b.scheme_contract_class3::text,
-			b.portfolioinvest_class3::text,
-			b.classsharer_class3::text,
-			b.fund::text,
-			null::date,
-			null::text
-		from pg_temp.t_report_npo_mb b
-		left join revenue r on r.sharer_id = b.sharer_id
-		group by 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21;
-	end;
-$function$;
+					set @RemoteSql = N'
+							select
+								cast(yeartransaction as integer) as yeartransaction, 
+								cast(yeareffective as integer) as yeareffective,
+								cast(account_type as text) as account_type,
+								cast(account_type as text) as sharer_type,
+								cast(value as numeric(35,2)) as value,
+								cast(type as text) as type,
+								cast(typedetail as text) as typedetail,
+								cast(name_status as text) as name_status,
+								cast(classsharer as text) as classsharer,
+								cast(scheme_contract as text) as scheme_contract,
+								cast(portfolioinvest as text) as portfolioinvest,
+								cast(accountmodel as text) as accountmodel,
+								cast(selfnumber_sharer as text) as code_sharer,
+								cast(yearcohort as integer) as yearcohort
+							from actuary.get_balance_moveandbalance_npo('
+								+ coalesce(N'''' +  replace(@pfrName, N'''', N'''''') + N'''', N'NULL') + N', '
+								+ N'''' +  convert(varchar(10), @startDate, 23) + N'''' + N', '
+								+ N'''' +  convert(varchar(10), @endDate, 23) + N'''' + N'
+							) as pg ';
 
-COMMIT;
+					set @sql = N'
+						select
+							*
+						from openquery([mloricabackreport], '''
+							+ replace(@RemoteSql, N'''', N'''''') +
+						N''')';
+
+			 end;
+	  
+	  if @fundName != N'Будущее'
+		begin
+			
+			set @sql =  
+                    case 
+                    when @fundOwner is not null 
+                    then
+                            '  if object_id(''tempdb..#tempLoad'') is not null drop table #tempLoad;
+                               create table #tempLoad (
+                                                                                     [yearTransaction] int
+                                                                                    ,[yearEffective] int
+                                                                                    ,[ACCOUNT_TYPE] nvarChar(3)
+                                                                                    ,[SHARER_TYPE] nvarChar(2)                                                          
+                                                                                    ,[VALUE] decimal(35,2)
+                                                                                    ,[type] nvarChar(50)
+                                                                                    ,[typeDetail] varChar(150)
+                                                                                    ,[NAME_STATUS] nvarChar(150)
+                                                                                    ,[classSharer] nvarChar(50) 
+                                                                                    ,[SCHEME_CONTRACT] nvarChar(250)
+                                                                                    ,[portfolioInvest] nvarChar(250)
+                                                                                    ,[accountModel]  nvarChar(3)        
+                                                                                    ,[CODE_SHARER] int 
+                                                                                    ,[yearCohort] int 
+                                                                                    ,[SCHEME_CONTRACT_class3] nvarChar(250)
+                                                                                    ,[portfolioInvest_class3] nvarChar(250)
+                                                                                    ,[classSharer_class3] nvarChar(50) 
+                                                                                    ,[fund] nvarChar(150)
+                                                                                    );					 
+                            insert into #tempLoad                            
+                            exec [project_xbrl].[class].[moveAndBalanceNPO]  @startDate =  '
+                            + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                            + '  ,  @endDate = ' 
+                            +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                            +  ' , @type = '  
+                            +  char(39) + @type +  char(39) 
+                            + ' , @fund = ' 
+                            +  char(39) + @fundOwner +  char(39) 
+                            + '; select  [yearTransaction],[yearEffective] ,[ACCOUNT_TYPE] ,[SHARER_TYPE],[VALUE],[type] ,[typeDetail] 
+                                               ,[NAME_STATUS],[classSharer],[SCHEME_CONTRACT] ,[portfolioInvest] 
+                                              ,[accountModel] ,[CODE_SHARER] ,[yearCohort]
+                                              ,[SCHEME_CONTRACT_class3],[portfolioInvest_class3],[classSharer_class3],[fund]  
+                                  from  #tempLoad;'
+      else 
+                          '  if object_id(''tempdb..#tempLoad'') is not null drop table #tempLoad;
+                             create table #tempLoad (
+                                                                                     [yearTransaction] int
+                                                                                    ,[yearEffective] int
+                                                                                    ,[ACCOUNT_TYPE] nvarChar(3)
+                                                                                    ,[SHARER_TYPE] nvarChar(2)                                                          
+                                                                                    ,[VALUE] decimal(35,2)
+                                                                                    ,[type] nvarChar(50)
+                                                                                    ,[typeDetail] varChar(150)
+                                                                                    ,[NAME_STATUS] nvarChar(150)
+                                                                                    ,[classSharer] nvarChar(50) 
+                                                                                    ,[SCHEME_CONTRACT] nvarChar(250)
+                                                                                    ,[portfolioInvest] nvarChar(250)
+                                                                                    ,[accountModel]  nvarChar(3)        
+                                                                                    ,[CODE_SHARER] int 
+                                                                                    ,[yearCohort] int 
+                                                                                    ,[SCHEME_CONTRACT_class3] nvarChar(250)
+                                                                                    ,[portfolioInvest_class3] nvarChar(250)
+                                                                                    ,[classSharer_class3] nvarChar(50) 
+                                                                                    ,[fund] nvarChar(150)
+                                                                                    );					 
+                            insert into #tempLoad                            
+                            exec [project_xbrl].[class].[moveAndBalanceNPO]  @startDate =  '
+                              + char(39) + replace(convert(varchar(10), @startDate, 102), '.', '-') + char(39) 
+                              + '  ,  @endDate = ' 
+                              +  char(39) + replace(convert(varchar(10), @endDate, 102), '.', '-') + char(39)
+                              +  ' , @type = '  
+                              +  char(39) + @type +  char(39) 
+                              + ' , @fund = null'
+                               + '; select  [yearTransaction],[yearEffective] ,[ACCOUNT_TYPE] ,[SHARER_TYPE],[VALUE],[type] ,[typeDetail] 
+                                                   ,[NAME_STATUS],[classSharer],[SCHEME_CONTRACT] ,[portfolioInvest] 
+                                                  ,[accountModel] ,[CODE_SHARER] ,[yearCohort]
+                                                  ,[SCHEME_CONTRACT_class3],[portfolioInvest_class3],[classSharer_class3],[fund]  
+                                       from  #tempLoad;'
+                    end;                     
+		end;
+end;
+
+
+                   /* Будущее F */
+                  	if @fundPrefix = 'F' exec ( @sql  );
+
+					print @sql;
+
+                    /* Эволюция EVO */
+                  	if @fundPrefix = 'EVO' exec ( @sql  ) at [mevoXBRL] ;
+
+--                   /* Телеком-Союз TS */
+--                  	if @fundPrefix = 'TS' exec ( @sql  ) at [172.16.16.33];
+--
+--                    /* Сафмар SF */
+--                  	if @fundPrefix = 'SF' exec ( @sql  ) at [mDBdwh] ;
+--
+--                    /*Большой BIG */
+--                  	if @fundPrefix = 'BIG' exec ( @sql  ) at [MBIGDWH] ;     
+--                    
+--                    /* УГМК Перспектива*/
+--                  	if @fundPrefix = 'UGMK' exec ( @sql  ) at [MPDWH] ;      
+--
+--                    /* ОПФ*/
+--                  	if @fundPrefix = 'OPF' exec ( @sql  ) at [MOPFDWH];      
+--                    
+--                    /* Федерация*/
+--                  	if @fundPrefix = 'FD' exec ( @sql  ) at [MFDDWH];      
+
+END;
