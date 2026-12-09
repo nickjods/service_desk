@@ -1,302 +1,617 @@
--- DROP FUNCTION actuary.get_balance_by_fundsource_pds(text, date, date);
+/****** Object: Procedure [class].[transactionNPOYearByHolding]   Script Date: 07.12.2026 14:56:04 ******/
+USE [project_xbrl];
+GO
+IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[class].[transactionNPOYearByHolding]') AND type IN (N'P', N'RF', N'PC'))
+BEGIN
+DROP PROCEDURE [class].[transactionNPOYearByHolding];
+END
+GO
 
-/*
- * ПДС: balanceByFund из MS SQL.
- * Атрибуты на p_end_date — по get_af_pds_fl; интервальный расчет баланса —
- * по get_balance_by_pension_scheme. Обе исходные функции не изменяются.
- *
- * Фильтр p_name_in_pfr: contract.fund_id. Выходной fundowner: sharer.fund_id,
- * как поле FUND в АФ ПДС. NULL / пустая строка — все фонды.
- * Баланс и проводки привязаны к account.owner_sharer_id, как в АФ ПДС.
- *
- * Срезы: p_end_date, затем последовательное вычитание одного года,
- * пока дата >= 31.12 года p_start_date. Это именно цикл MS SQL,
- * включая перенос 29 февраля на 28 февраля при вычитании года.
- * Статуса «ПодготовкаКЗакрытию» в PostgreSQL нет; коды отбора — из АФ ПДС.
- *
- * Сумма не обрезается снизу нулем. Существующая запись нулевого баланса
- * входит в countaccount; отсутствие записи не входит. Если у участника
- * нет баланса ни на одну отчетную дату, итог содержит группу с NULL
- * yeartransaction, countaccount = 0 и value = NULL, как LEFT JOIN в MS SQL.
- *
- * Зависимость: actuary.get_pension_scheme_for_report(integer[], integer[],
- * date, date, text), поля sharer_id, number, investment_portfolio_name.
- */
-CREATE OR REPLACE FUNCTION actuary.get_balance_by_fundsource_pds(p_name_in_pfr text, p_start_date date, p_end_date date)
- RETURNS TABLE(yeartransaction integer, yeareffective integer, fundowner text, scheme_contract text, portfolioinvest text, countaccount integer, value numeric)
- LANGUAGE plpgsql
-AS $function$
-	declare
-		v_name_in_pfr text;
-		v_end_exclusive date;
-		v_balance_from date;
-		v_duplicate_sharer integer;
-	begin
-		if p_start_date is null or p_end_date is null then
-			raise exception 'Inputs dates is NULL';
-		end if;
+SET ANSI_NULLS ON;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+CREATE PROCEDURE [class].[transactionNPOYearByHolding](@startDate date, @endDate date,@type varchar(21) = 'Движение' ,@fund varchar(150),@holding varChar(250)) as
+BEGIN TRY
+---------------------------------------------------------------
+--НПО Операции по пенс.счёту 
+-- в году
+--за период @startDate and @endDate
+---------------------------------------------------------------
+set nocount on;
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+--   Список счетов     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+if object_id('tempdb..#listSharer') is not null drop table #listSharer;    
+select distinct   [pension].[PENSION_TYPE],
+                            [sharer].[ID_SHARER],[sharer].[ID_CONTRACT],[sharer].[SELFNUMBER] as [CODE_SHARER]
+                            ,year([effective].[VALUE_DATE]) as [yearEffective]
+                            ,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+                            ,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
+                            ,concat('',[status].[ORDER_STATUS],'. ',[status].[NAME_STATUS]) as [NAME_STATUS]
+                            ,[classSharer].[VALUE]  as [classSharer] --страховой, инвестиционный
+                            ,[indexScheme].[npo_index_sheme]        as [SCHEME_CONTRACT]
+                            ,[sharer].[portfolioInvest]
+                            
+                            -- класс 3
+                            ,case when [sharer].[ACCOUNT_TYPE] = N'СПС' and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат') then [contractJuridical3].[SCHEME_CONTRACT] end as [SCHEME_CONTRACT_class3]
+                            ,case when [sharer].[ACCOUNT_TYPE] = N'СПС' and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат') then [contractJuridical3].[portfolioInvest] end as [portfolioInvest_class3]
+                            ,case when [sharer].[ACCOUNT_TYPE] = N'СПС' and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат') then [contractNaturalClass3].[classSharer] end as [classSharer_class3] --страховой, инвестиционный
+                           ,
+                           case 
+                           when  [sharer].[ACCOUNT_TYPE] = N'ИПС'  and 
+                           coalesce([pension].[PENSION_TYPE],'') = N'пожизненно' 
+                           and [status].[NAME_STATUS] = N'ПериодВыплат' 
+                            then 'BBA' 
+                           else 'VFA' 
+                           end as [accountModel]
+                           
+                           , 
+                             /* 
+                            Класс 1.1                           Год вступления в силу договора                                                        
+                            Клас 1.2                             Год "Дата назначения пенсии"                                                           
+                            Класс 1.3              Год  "Дата заключения договора с вкладчиком"                                                                   
+                            Класс 2                    Год вступления в силу договора                                                   
+                            Класс 3                Год  "Дата заключения договора с вкладчиком"                                        
+                            */
+                           case 
+                                when [sharer].[ACCOUNT_TYPE] = N'СПС' 
+                                and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат') 
+                                then year([contract].[SIGN_DATE])  --Класс 1.3 и 3
+                                
+                                when [sharer].[ACCOUNT_TYPE] = N'ИПС' 
+                                and [status].[NAME_STATUS] = N'ПериодВыплат' 
+                                then year(coalesce([pension].[START_DATE],'1900-01-01') ) --Класс 1.2
+                                else year([effective].[VALUE_DATE])
+                            end as [yearCohort]  /*Год когорты*/
+                           ,[contract].[fund]
+                           ,[sharer].[holdingName]
+into #listSharer                            
+from [project_xbrl].[npo].[registrSharerDate] (@endDate) as [sharer] 
+               join [project_xbrl].[npo].[registrContract] () as [contract] on [contract].[ID_CONTRACT] = [sharer].[ID_CONTRACT] 
+                                                and coalesce([contract].[fund],'') = coalesce(@fund,[contract].[fund],'')
+               join [project_xbrl].[npo].[statusSharerDate](@endDate)  as [status] on [status].[ID_SHARER] = [sharer].[ID_SHARER]
+               join [project_xbrl].[npo].[statusContractDate](@endDate) as [statusContract] on [statusContract].[ID_CONTRACT] = [sharer].[ID_CONTRACT]
 
-		if p_start_date > p_end_date then
-			raise exception 'Дата начала периода больше даты окончания';
-		end if;
+                    left join [DWH].[npf].[npo_pension_scheme]  as [scheme] on [sharer].[ID_SCHEME] = [scheme].[npo_pension_scheme_id]
+                    left join [DWH].[npf].[npo_scheme] as [indexScheme] on [scheme].[npo_scheme_id] = [indexScheme].[npo_scheme_id]
 
-		v_name_in_pfr := nullif(p_name_in_pfr, '');
-		v_end_exclusive := p_end_date + 1;
-		v_balance_from := p_start_date - 1;
+               left join [project_xbrl].[npo].[statusSharerEffectiveDate] (@endDate) as [effective] on [sharer].[ID_SHARER] = [effective].[ID_SHARER]
+               left join [project_xbrl].[npo].[classSharerDate] (@endDate) as [classSharer] on [classSharer].[ID_SHARER] = [sharer].[ID_SHARER]  
+               left join [project_xbrl].[npo].[registrPensionDate] (@endDate) as [pension] on [pension].[ID_SHARER] = [sharer].[ID_SHARER] --and [pension].[PENSION_TYPE] = N'пожизненно'
+              -- left join [project_xbrl].[npo].[sharerAnnuityDate] (@endDate)  as [sharerAnnuity] on [sharerAnnuity].[ID_SHARER] = [sharer].[ID_SHARER]
+                                    
+               ---------------------------------for WHERE--------------------------------------------
+                left join [project_xbrl].[npo].[balanceDate](dateAdd(day,-1,@startDate)) as [balanceStart] on [balanceStart].[ID_SHARER] = [sharer].[ID_SHARER]
+                left join [project_xbrl].[npo].[balanceDate](@endDate) as [balanceEnd] on [balanceEnd].[ID_SHARER] = [sharer].[ID_SHARER]
+                
+               -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                -- СПС ОбязательстваНаНачалоПериода
+                left join [project_xbrl].[npo].[balanceDateSPS](@startDate) as [balanceStartSPS] on [balanceStartSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
+                -- СПС ОбязательстваНаКонецПериода
+                left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@endDate)) as [balanceEndSPS] on [balanceEndSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
+                
+                -- for cohort klass 3
+                left join (
+                        select [sharer].[ID_CONTRACT], max([sharer].[SCHEME_CONTRACT]) as [SCHEME_CONTRACT],max([sharer].[portfolioInvest]) as [portfolioInvest]
+                        from [project_xbrl].[npo].[registrSharerDate] (@endDate) as [sharer] 
+                        where [sharer].[ACCOUNT_TYPE] = N'СПС' and [sharer].[SHARER_TYPE] =  N'ЮЛ'
+                        group by [sharer].[ID_CONTRACT]
+                        ) as [contractJuridical3] on [contractJuridical3].[ID_CONTRACT] = [sharer].[ID_CONTRACT] and [sharer].[ACCOUNT_TYPE]  = N'СПС' and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат')
+                        
 
-		-- Повторный вызов в одной транзакции.
-		drop table if exists pg_temp.t_scope_fundsource_pds;
-		drop table if exists pg_temp.t_accounts_fundsource_pds;
-		drop table if exists pg_temp.t_tx_fundsource_pds;
-		drop table if exists pg_temp.t_balance_fundsource_pds;
-		drop table if exists pg_temp.t_balance_period_fundsource_pds;
-		drop table if exists pg_temp.t_base_fundsource_pds;
-		drop table if exists pg_temp.t_scheme_fundsource_pds;
-		drop table if exists pg_temp.t_dates_fundsource_pds;
-		drop table if exists pg_temp.t_balance_dates_fundsource_pds;
+                 left join (
+                        select [sharer].[ID_CONTRACT], max(case when [classSharer].[ID_SHARER] is not null then N'страховой' else N'инвестиционный' end ) as [classSharer] 
+                        from [project_xbrl].[npo].[registrSharer] () as [sharer] 
+                            join [project_xbrl].[npo].[statusSharerDate](@endDate)  as [status] on [status].[ID_SHARER] = [sharer].[ID_SHARER]
+                            left join [project_xbrl].[npo].[classSharerDate] (@endDate) as [classSharer] on [classSharer].[ID_SHARER] = [sharer].[ID_SHARER] and [classSharer].[VALUE] = N'страховой'
+                        where [sharer].[ACCOUNT_TYPE] = N'СПС' and [sharer].[SHARER_TYPE] =  N'ФЛ'
+                        and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат')    
+                        group by [sharer].[ID_CONTRACT]
+                        ) as [contractNaturalClass3] on [contractNaturalClass3].[ID_CONTRACT] = [sharer].[ID_CONTRACT] and [sharer].[ACCOUNT_TYPE]  = N'СПС' and [status].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат')     
+                        
+                
+    where [sharer].[ACCOUNT_TYPE] in ( N'ИПС', N'СПС' ) and [sharer].[holdingName] = coalesce(@holding,[sharer].[holdingName])
+                  and [contract].[fund] = coalesce(@fund,[contract].[fund])
+                            and not (
+                                              coalesce([balanceStart].[VALUE],0) = 0                                             
+                                      and coalesce([balanceEnd].[VALUE],0) = 0  
+                                      and [sharer].[ID_SHARER] not in (select [ID_SHARER] from [npo].[transaction] () where [VALUE_DATE] between @startDate and @endDate)
+                                      
+                                      and [sharer].[ID_SHARER] not in (
+                                                                                            select [statusSharer].[ID_SHARER] 
+                                                                                            from [project_xbrl].[npo].[statusSharerDate](@startDate) as [statusSharer] 
+                                                                                            where [statusSharer].[NAME_STATUS] in ( N'Открыт',N'Действует',N'ПериодВыплат',N'ПодготовкаКЗакрытию')
+                                                                                            union all
+                                                                                            select [statusSharer].[ID_SHARER] 
+                                                                                            from [project_xbrl].[npo].[statusSharer]() as [statusSharer]
+                                                                                            where [statusSharer].[VALUE_DATE] between @startDate and @endDate
+                                                                                                                  and [statusSharer].[NAME_STATUS]= N'Открыт' 
+                                                                                            )        
+               )  option(recompile);
+                                                                     
+create index  [IDX_listSharer] on  #listSharer  ([ID_SHARER]);    
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+if @type = N'Движение'  begin  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+if object_id('tempdb..#data') is not null drop table #data;    
 
-		-- Область загрузки до отбора по балансам, проводкам и статусам.
-		create temp table t_scope_fundsource_pds on commit drop as
-		select
-			s.id as sharer_id,
-			f_sharer.name_in_pfr::text as fundowner
-		from ourpension.sharer s
-		join ourpension.contract c on c.id = s.contract_id
-		left join ourpension.fund f on f.id = c.fund_id
-		left join ourpension.fund f_sharer on f_sharer.id = s.fund_id
-		where c.service_type = 'PDS'
-			and (v_name_in_pfr is null or f.name_in_pfr = v_name_in_pfr);
+select 
+year([transaction].[VALUE_DATE]) as [yearTransaction]
+,[sharer].[yearEffective]
+,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
 
-		create unique index on t_scope_fundsource_pds (sharer_id);
-		analyze pg_temp.t_scope_fundsource_pds;
+,count(distinct [sharer].[ID_SHARER]) as [countSharer]
+,sum(
+case 
+when [transaction].[CODE_OPERATION] in (6     /*Выплата пенсии участнику*/ ,13               /*Подоходный налог с пенсии*/ ,14    /*Выплата по исполнительному листу*/
+                                                                                    ,33          /*Возврат пенсий*/,34               /*Возврат НДФЛ с пенсий*/ )
+                                                                                     and [sharer].[SHARER_TYPE] = N'ЮЛ' 
+then 0
+when [transaction].[CODE_OPERATION] in (6     /*Выплата пенсии участнику*/ ,13               /*Подоходный налог с пенсии*/ ,14    /*Выплата по исполнительному листу*/
+                                                                                    ,33          /*Возврат пенсий*/,34               /*Возврат НДФЛ с пенсий*/ )
+                                                                                     and [sharer].[SHARER_TYPE] = N'ФЛ' and [sharer].[ACCOUNT_TYPE] in (N'ИПС' , N'СПС')
+then
+        case
+              when [transaction].[CODE_OPERATION] in (6     /*Выплата пенсии участнику*/ ,13               /*Подоходный налог с пенсии*/ ,14    /*Выплата по исполнительному листу*/) 
+                            and [transaction].[TYPE_VALUE] = 'DB' 
+              then -1 * [transaction].[VALUE]   
+              when [transaction].[CODE_OPERATION] in (33   /*Возврат пенсий*/,34               /*Возврат НДФЛ с пенсий*/) 
+                              and [transaction].[TYPE_VALUE] = 'CR' 
+              then [transaction].[VALUE]   
+              else 0
+        end
 
-		create temp table t_accounts_fundsource_pds on commit drop as
-		select a.id as account_id, s.sharer_id
-		from pg_temp.t_scope_fundsource_pds s
-		join back_office.account a on a.owner_sharer_id = s.sharer_id;
+        when [transaction].[CODE_OPERATION] in (5            /*МГД*/ ,12      /*Доначисленный доход*/ ) and day([transaction].[VALUE_DATE]) = 31  and month([transaction].[VALUE_DATE]) = 12
+        then [transaction].[SIGN_VALUE] * [transaction].[VALUE]
+        when [transaction].[CODE_OPERATION] in (5            /*МГД*/ ,12      /*Доначисленный доход*/ ) and not (day([transaction].[VALUE_DATE]) = 31  and month([transaction].[VALUE_DATE]) = 12)
+        then 0
+        
+        else [transaction].[SIGN_VALUE] * [transaction].[VALUE]                             
+end  ) as [VALUE]
+                              ,
+                              case
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                   4             --От работодателя
+                                                                                                  ,8             --Целевые взносы
+                                                                                                  ,11          --Ч/з банк
+                                                                                                  ,38          --Возврат взносов вкладчику
+                                                                                                  )
+                              then N'1. Взносы'
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'')  = N'пожизненно'
+                              then '2.1 Выплата пенсии. Пожизненная'
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'')  in ( N'срочно',N'до исчерпания')
+                              then '2.2 Выплата пенсии. Срочная'                              
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'') not in ( N'пожизненно',N'срочно',N'до исчерпания')
+                              then '2.3 Выплата пенсии'
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                      17       --Выплата выкупной суммы - основная выплата
+                                                                                                     ,49  --Выплата выкупной суммы - дополнительная выплата 
+                                                                                                     ,19       --Подоходный налог с выкупной суммы
+                                                                                                     ,39       --Выплата выкупной суммы без расторжения
+                                                                                                     ,49  --Выплата выкупной суммы - дополнительная выплата
+                                                                                                     ,35       --Возврат выкупных сумм
+                                                                                                     ,36       --Возврат НДФЛ с выкупных сумм
+                                                                                                    )
+                              then '3. Выплата выкупной суммы'
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                      20 --Выплата унаследованных сумм - основная выплата
+                                                                                                     ,50 --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                     ,21       --Подоходный налог с унаследованной суммы
+                                                                                                     ,50  --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                     ,37       --Возврат унаследованных сумм
+                                                                                                    )                                             
+                              then '4. Выплаты правопреемникам'
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                      5          --МГД
+                                                                                                     ,12       --Доначисленный доход
+                                                                                                     ) and day([transaction].[VALUE_DATE]) = 31  and month([transaction].[VALUE_DATE]) = 12
+                               then N'5. ИД'      
+                               when  [transaction].[CODE_OPERATION] in ( 
+                                                                                                        23     --Списание в СР
+                                                                                                       ,24     --Поступление из СР
+                                                                                                       ,7         --Слияние счетов (со взносов)
+                                                                                                       ,29     --Слияние счетов (с дохода)
+                                                                                                       )
+                               then N'6. Сумма переводов'
+                               when [transaction].[CODE_OPERATION] in (  
+                                                                                                       30      --Перевод между счетами (со взносов)
+                                                                                                      ,31      --Перевод между счетами (с дохода)                                              
+                                                                                                      ,18      --Восстановление АБ
+                                                                                                     )
+                               then N'7. Иные переводы'
+                              end as [type]
+,[transaction].[SUB_ACCOUNT_TYPE] as [typeDetail]                          
+,[sharer].[NAME_STATUS]
+,[sharer].[classSharer] --страховой, инвестиционный
+,[sharer].[SCHEME_CONTRACT]
+,[sharer].[portfolioInvest]
+,[sharer].[accountModel]
+,[sharer].[CODE_SHARER]
+,[sharer].[yearCohort]
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]
 
-		create unique index on t_accounts_fundsource_pds (account_id);
-		analyze pg_temp.t_accounts_fundsource_pds;
+,coalesce([orderIn].[date],[orderOut].[date]) as [orderDate]
+,coalesce([orderIn].[number],[orderOut].[number]) as [orderNumber]
+,[sharer].[holdingName]
 
-		-- Одно чтение transaction. Для отбора нужен только факт любой проводки.
-		-- Обе стороны проводки учитываются; повторения участника убираются.
-		-- Фильтра approved/deleted/revoked нет, как в отборе исходной АФ ПДС.
-		create temp table t_tx_fundsource_pds on commit drop as
-		select distinct x.sharer_id
-		from back_office.transaction t
-		left join pg_temp.t_accounts_fundsource_pds ca on ca.account_id = t.credit_account_id
-		left join pg_temp.t_accounts_fundsource_pds da on da.account_id = t.debit_account_id
-		cross join lateral (values (ca.sharer_id), (da.sharer_id)) x(sharer_id)
-		where t.effective_date >= p_start_date
-			and t.effective_date < v_end_exclusive
-			and x.sharer_id is not null;
+into #data
+from #listSharer as [sharer] 
+                      join [project_xbrl].[npo].[transaction]() as [transaction]  on [transaction].[ID_SHARER] = [sharer].[ID_SHARER] 
+                                            and [transaction].[VALUE_DATE] between @startDate and @endDate
+                                            and [transaction].[CODE_OPERATION] in (  
+                                                                                                           4    --От работодателя
+                                                                                                          ,8    --Целевые взносы
+                                                                                                         ,11   --Ч/з банк
+                                                                                                         ,38   --Возврат взносов вкладчику
+                                                                                                        ,
+                                                                                                         6      --Выплата пенсии участнику
+                                                                                                        ,13    --Подоходный налог с пенсии
+                                                                                                        ,14    --Выплата по исполнительному листу
+                                                                                                        ,33    --Возврат пенсий
+                                                                                                        ,34    --Возврат НДФЛ с пенсий      
+                                                                                                        ,  
+                                                                                                         17    --Выплата выкупной суммы - основная выплата
+                                                                                                        ,49  --Выплата выкупной суммы - дополнительная выплата
+                                                                                                        ,19    --Подоходный налог с выкупной суммы
+                                                                                                        ,39    --Выплата выкупной суммы без расторжения
+                                                                                                        ,49  --Выплата выкупной суммы - дополнительная выплата
+                                                                                                        ,35    --Возврат выкупных сумм
+                                                                                                        ,36    --Возврат НДФЛ с выкупных сумм
+                                                                                                        ,
+                                                                                                         20 --Выплата унаследованных сумм - основная выплата
+                                                                                                        ,50 --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                        ,21    --Подоходный налог с унаследованной суммы
+                                                                                                        ,50  --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                        ,37    --Возврат унаследованных сумм
+                                                                                                        ,
+                                                                                                         5      --МГД
+                                                                                                        ,12    --Доначисленный доход
+                                                                                                        ,
+                                                                                                        23     --Списание в СР
+                                                                                                       ,24     --Поступление из СР
+                                                                                                       ,7         --Слияние счетов (со взносов)
+                                                                                                       ,29     --Слияние счетов (с дохода)
+                                                                                                       ,
+                                                                                                        30     --Перевод между счетами (со взносов)
+                                                                                                       ,31     --Перевод между счетами (с дохода)                                              
+                                                                                                       ,18     --Восстановление АБ
+                                                                                                      )
+                                                                                                      
+             --п/п  Входящие                    
+                  left join (
+                                    select [order].[npo_agreement_id],max([orderIn].[npo_entry_contribution_payment_id]) as [npo_entry_contribution_payment_id]
+                                    ,cast([order].[date] as date) as [date] 
+                                    ,max([order].[PP_number]) as [number]
+                                    from [mDWH4].[DWH].[npf].[npo_income_payment_order] as [order] with (nolock)  
+                                                 join (select distinct [npo_entry_contribution_payment_id],[npo_entry_contribution_document]
+                                                         from [mDWH4].[DWH].[npf].[npo_entry_contribution_payment_table_part] with (nolock) 
+                                                         ) as [orderIn] on  [orderIn].[npo_entry_contribution_document] = [order].[npo_income_payment_order_id]
+                                    where cast( [order].[date] as date)   between @startDate and @endDate
+                                    group by [order].[npo_agreement_id],cast([order].[date] as date)
+                                  ) as [orderIn] on [sharer].[ID_CONTRACT]  =  [orderIn].[npo_agreement_id]  
+                                                         and [orderIn].[date] = [transaction].[VALUE_DATE]
+                                                         and [orderIn].[npo_entry_contribution_payment_id] = [transaction].[ID_DOCUMENT]
+                  --п/п  Исходящие              
+                  left join (
+                                    select distinct [order].[npo_outcome_payment_order_id]
+                                    ,cast([order].[outcoming_document_date] as date) as [date] 
+                                    ,[order].[outcoming_document_number] as [number]
+                                    from [DWH].[npf].[npo_outcome_payment_order] as  [order] with (nolock)  
+                                   where cast( [order].[date] as date) between @startDate and @endDate
+                                  ) as [orderOut] on  [orderOut].[npo_outcome_payment_order_id] = [transaction].[ID_DOCUMENT]
+                                 
+group by 
+                              year([transaction].[VALUE_DATE]) 
+                              ,[sharer].[yearEffective]
+                              ,[sharer].[yearCohort]
+                              ,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+                              ,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
+                              ,[sharer].[NAME_STATUS]
+                              ,[sharer].[classSharer] --страховой, инвестиционный
+                              ,[sharer].[SCHEME_CONTRACT]
+                              ,[sharer].[portfolioInvest]
+,[transaction].[SUB_ACCOUNT_TYPE]                     
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]
+,coalesce([orderIn].[date],[orderOut].[date]) 
+,coalesce([orderIn].[number],[orderOut].[number])
 
-		create unique index on t_tx_fundsource_pds (sharer_id);
-		analyze pg_temp.t_tx_fundsource_pds;
+                              ,[sharer].[accountModel]         
+                              ,[sharer].[CODE_SHARER]
+                              ,
+                              case
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                   4             --От работодателя
+                                                                                                  ,8             --Целевые взносы
+                                                                                                  ,11          --Ч/з банк
+                                                                                                  ,38          --Возврат взносов вкладчику
+                                                                                                 )
+                              then N'1. Взносы'
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'')  = N'пожизненно'
+                              then '2.1 Выплата пенсии. Пожизненная'
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'')  in ( N'срочно',N'до исчерпания')
+                              then '2.2 Выплата пенсии. Срочная'                              
+                              when [transaction].[CODE_OPERATION] in (
+                                                                                                    6              --Выплата пенсии участнику
+                                                                                                   ,13         --Подоходный налог с пенсии
+                                                                                                   ,14         --Выплата по исполнительному листу
+                                                                                                   ,33         --Возврат пенсий
+                                                                                                   ,34         --Возврат НДФЛ с пенсий      
+                                                                                                   )
+                                           and coalesce([sharer].[PENSION_TYPE] ,'') not in ( N'пожизненно',N'срочно',N'до исчерпания')
+                              then '2.3 Выплата пенсии'
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                       17      --Выплата выкупной суммы - основная выплата
+                                                                                                      ,49  --Выплата выкупной суммы - дополнительная выплата
+                                                                                                      ,19      --Подоходный налог с выкупной суммы
+                                                                                                      ,39      --Выплата выкупной суммы без расторжения
+                                                                                                      ,49  --Выплата выкупной суммы - дополнительная выплата
+                                                                                                      ,35      --Возврат выкупных сумм
+                                                                                                      ,36      --Возврат НДФЛ с выкупных сумм
+                                                                                                     )
+                              then '3. Выплата выкупной суммы'
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                      20 --Выплата унаследованных сумм - основная выплата
+                                                                                                     ,50 --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                     ,21       --Подоходный налог с унаследованной суммы
+                                                                                                     ,50  --Выплата унаследованных сумм - дополнительная выплата
+                                                                                                     ,37       --Возврат унаследованных сумм
+                                                                                                     )                                             
+                              then '4. Выплаты правопреемникам'
+                              
+                              when [transaction].[CODE_OPERATION] in (  
+                                                                                                       5         --МГД
+                                                                                                      ,12      --Доначисленный доход
+                                                                                                     )  and day([transaction].[VALUE_DATE]) = 31  and month([transaction].[VALUE_DATE]) = 12
+                               then N'5. ИД'      
+                               when  [transaction].[CODE_OPERATION] in ( 
+                                                                                                         23    --Списание в СР
+                                                                                                        ,24    --Поступление из СР
+                                                                                                        ,7        --Слияние счетов (со взносов)
+                                                                                                        ,29    --Слияние счетов (с дохода)
+                                                                                                        )
+                                                                                                
+                               then N'6. Сумма переводов'
+                               when [transaction].[CODE_OPERATION] in (  
+                                                                                                       30      --Перевод между счетами (со взносов)
+                                                                                                      ,31      --Перевод между счетами (с дохода)                                              
+                                                                                                      ,18      --Восстановление АБ
+                                                                                                     )
+                               then N'7. Иные переводы'
+                              end 
+                              ,[sharer].[holdingName]
+                              option(recompile);
 
-		-- Одно чтение balance. Концы интервалов включительны.
-		-- Не разбиваем по мнемоникам: суммируются все счета участника.
-		create temp table t_balance_fundsource_pds on commit drop as
-		select
-			a.sharer_id,
-			b.start_date,
-			b.end_date,
-			sum(b.total_credit - b.total_debit) as amount
-		from back_office.balance b
-		join pg_temp.t_accounts_fundsource_pds a on a.account_id = b.account_id
-		where b.start_date <= p_end_date
-			and b.end_date >= v_balance_from
-		group by a.sharer_id, b.start_date, b.end_date;
 
-		create index on t_balance_fundsource_pds (sharer_id, start_date, end_date);
-		analyze pg_temp.t_balance_fundsource_pds;
 
-		create temp table t_balance_period_fundsource_pds on commit drop as
-		select
-			b.sharer_id,
-			sum(b.amount) filter (
-				where b.start_date <= v_balance_from and b.end_date >= v_balance_from
-			) as balance_start,
-			sum(b.amount) filter (
-				where b.start_date <= p_end_date and b.end_date >= p_end_date
-			) as balance_end
-		from pg_temp.t_balance_fundsource_pds b
-		where (b.start_date <= v_balance_from and b.end_date >= v_balance_from)
-			or (b.start_date <= p_end_date and b.end_date >= p_end_date)
-		group by b.sharer_id;
+select
+[yearTransaction]
+,[sharer].[yearEffective]
+,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
 
-		create unique index on t_balance_period_fundsource_pds (sharer_id);
-		analyze pg_temp.t_balance_period_fundsource_pds;
+,[countSharer]
+,sum([VALUE]) as [VALUE]
+,[type]
+                              
+,[typeDetail]                          
+,[sharer].[NAME_STATUS]
+,[sharer].[classSharer] --страховой, инвестиционный
+,[sharer].[SCHEME_CONTRACT]
+,[sharer].[portfolioInvest]
+,[sharer].[accountModel]
+,[sharer].[CODE_SHARER]
+,[sharer].[yearCohort]
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]
 
-		create temp table t_base_fundsource_pds on commit drop as
-		select
-			s.sharer_id,
-			extract(year from ssh_eff.status_date)::integer as yeareffective,
-			s.fundowner
-		from pg_temp.t_scope_fundsource_pds s
-		left join pg_temp.t_balance_period_fundsource_pds b on b.sharer_id = s.sharer_id
-		left join lateral (
-			select ssh.status_date
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = s.sharer_id
-				and ssh.id = 1
-				and ssh.status_date < v_end_exclusive
-			order by ssh.status_date
-			limit 1
-		) ssh_eff on true
-		left join lateral (
-			select ssh.code
-			from ourpension.sharer_statuses_history ssh
-			where ssh.sharer_id = s.sharer_id
-				and ssh.status_date < p_start_date + 1
-			order by ssh.status_date desc, ssh.id desc
-			limit 1
-		) last_before_ssh on true
-		where coalesce(b.balance_start, 0) <> 0
-			or coalesce(b.balance_end, 0) <> 0
-			or exists (
-				select 1
-				from pg_temp.t_tx_fundsource_pds tx
-				where tx.sharer_id = s.sharer_id
-			)
-			or last_before_ssh.code in ('KA0', 'LA0', 'MA0')
-			or exists (
-				select 1
-				from ourpension.sharer_statuses_history ssh
-				where ssh.sharer_id = s.sharer_id
-					and ssh.code in ('MA0', 'KA0')
-					and ssh.status_date >= p_start_date
-					and ssh.status_date < v_end_exclusive
-			);
+,max(case when coalesce([VALUE],0) != 0 then [orderDate] end) as [orderDate]
+,max(case when coalesce([VALUE],0) != 0 then [orderNumber] end ) as [orderNumber]
+,[sharer].[holdingName]
 
-		create unique index on t_base_fundsource_pds (sharer_id);
-		analyze pg_temp.t_base_fundsource_pds;
+from #data as [sharer] 
+group by [yearTransaction]
+,[sharer].[yearEffective]
+,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
+,[countSharer]
+,[type]
+,[typeDetail]                          
+,[sharer].[NAME_STATUS]
+,[sharer].[classSharer] --страховой, инвестиционный
+,[sharer].[SCHEME_CONTRACT]
+,[sharer].[portfolioInvest]
+,[sharer].[accountModel]
+,[sharer].[CODE_SHARER]
+,[sharer].[yearCohort]
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]
+,[sharer].[holdingName]
+option(recompile);
+                              
+end;
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+if @type =  N'Доход'  begin  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                          select 
+                           year([transaction].[VALUE_DATE]) as [yearTransaction]
+                           ,[sharer].[yearEffective]
+                          ,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+                          ,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
 
-		-- Схема и портфель фиксируются на конец периода для всех годовых срезов.
-		-- История портфеля участника имеет приоритет, как в АФ ПДС.
-		create temp table t_scheme_fundsource_pds on commit drop as
-		with sharer_ids as (
-			select array_agg(b.sharer_id order by b.sharer_id)::integer[] as ids
-			from pg_temp.t_base_fundsource_pds b
-			having count(*) > 0
-		),
-		pension_scheme_raw as materialized (
-			select gps.sharer_id, gps."number", gps.investment_portfolio_name
-			from sharer_ids a
-			cross join lateral actuary.get_pension_scheme_for_report(
-				a.ids, '{}'::integer[], p_end_date, p_end_date, 'PDS'
-			) gps
-		)
-		select distinct
-			b.sharer_id,
-			gps."number"::text as scheme_contract,
-			coalesce(pis.portfolioinvest, gps.investment_portfolio_name)::text as portfolioinvest
-		from pg_temp.t_base_fundsource_pds b
-		left join pension_scheme_raw gps on gps.sharer_id = b.sharer_id
-		left join lateral (
-			select his.name as portfolioinvest
-			from ourpension.invest_strategy_history_sharer ishs
-			join prod_line.hb_invest_strategy his on his.id = ishs.strategy_id
-			where ishs.sharer_id = b.sharer_id
-				and ishs.begin_date < v_end_exclusive
-				and (ishs.end_date is null or ishs.end_date >= p_end_date)
-			order by ishs.begin_date desc, ishs.id desc
-			limit 1
-		) pis on true;
+                          ,count(distinct [sharer].[ID_SHARER]) as [countSharer]
+                          ,sum([transaction].[SIGN_VALUE] * [transaction].[VALUE]) as [VALUE]
+                          ,N'ИД' as [type]
+                          ,[transaction].[SUB_ACCOUNT_TYPE] as [typeDetail]                          
+                                                   
+                          ,[sharer].[NAME_STATUS]
+                          ,[sharer].[classSharer] --страховой, инвестиционный
+                          ,[sharer].[SCHEME_CONTRACT]
+                          ,[sharer].[portfolioInvest]
+                          ,[sharer].[accountModel]
+                          ,[sharer].[CODE_SHARER]
+                          ,[sharer].[yearCohort]
 
-		-- Одинаковые отчетные атрибуты схлопнуты DISTINCT выше.
-		-- Разные назначения нельзя выбирать произвольно или умножать на баланс.
-		select s.sharer_id
-		into v_duplicate_sharer
-		from pg_temp.t_scheme_fundsource_pds s
-		group by s.sharer_id
-		having count(*) > 1
-		order by s.sharer_id
-		limit 1;
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]
 
-		if found then
-			raise exception 'Несколько схем/портфелей для участника % на дату %', v_duplicate_sharer, p_end_date;
-		end if;
+,nullif(getDate(),getDate()) as [orderDate]
+,coalesce('','') as [orderNumber]
+,[sharer].[holdingName]
 
-		create unique index on t_scheme_fundsource_pds (sharer_id);
-		analyze pg_temp.t_scheme_fundsource_pds;
+  from #listSharer as [sharer] 
+                                  join [project_xbrl].[npo].[transaction]() as [transaction] on [transaction].[ID_SHARER] = [sharer].[ID_SHARER]
+                                                                     and [transaction].[CODE_OPERATION] in (  5               /*МГД*/  , 12    /*Доначисленный доход*/) 
+                                                                     and day([transaction].[VALUE_DATE]) = 31  
+                                                                     and month([transaction].[VALUE_DATE]) = 12
+                          group by 
+                          year([transaction].[VALUE_DATE]) 
+                          ,[sharer].[yearEffective]
+                          ,[sharer].[yearCohort]
+                          ,[sharer].[ACCOUNT_TYPE]  -- N'ИПС' , N'СПС'
+                          ,[sharer].[SHARER_TYPE]      -- N'ФЛ', N'ЮЛ'
+                          ,[sharer].[NAME_STATUS]
+                          ,[sharer].[classSharer] --страховой, инвестиционный
+                          ,[sharer].[SCHEME_CONTRACT]
+                          ,[sharer].[portfolioInvest]
+,[transaction].[SUB_ACCOUNT_TYPE]                      
+,[sharer].[SCHEME_CONTRACT_class3]
+,[sharer].[portfolioInvest_class3]
+,[sharer].[classSharer_class3]
+,[sharer].[fund]                         
+                          ,[sharer].[accountModel]     
+                          ,[sharer].[CODE_SHARER]
+                          ,[sharer].[holdingName]
+                          option(recompile);
+end;
 
-		create temp table t_dates_fundsource_pds on commit drop as
-		with recursive report_dates as (
-			select p_end_date as dt
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+if @type = N'Остатки'  begin
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+     declare @date date =@endDate;
+     declare @startDateYear date = cast(concat('',year(@startDate),'-12-31') as date);
+     declare @dateTo date;
+    
+     if object_id('tempdb..#balanceYear') is not null drop table #balanceYear;
+  
+     select year(@date) as [yearTransaction]
+     ,coalesce([balanceSPS].[VALUE],[balance].[VALUE],0) as [VALUE]
+     ,[sharer].[ID_SHARER]
+     into #balanceYear
+     from #listSharer as [sharer] 
+             left join [project_xbrl].[npo].[balanceDate] (@date) as [balance]  on [balance].[ID_SHARER] = [sharer].[ID_SHARER] 
+              -- СПС Обязательства
+             left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@date)) as [balanceSPS] on [balanceSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
+     option(recompile);
+     
+      set @dateTo = @date;
+      set @date = dateAdd(Year,-1,@date);
+      while @date >= @startDateYear -- 31 12
+      begin
+             insert into #balanceYear 
+                               select year(@date) as [yearTransaction]
+                               ,coalesce([balanceSPS].[VALUE],[balance].[VALUE],0) as [VALUE]
+                               ,[sharer].[ID_SHARER]
+                               from #listSharer as [sharer] 
+                                       left join [project_xbrl].[npo].[balanceDate] (@date) as [balance] on [balance].[ID_SHARER] = [sharer].[ID_SHARER] 
+                                        -- СПС Обязательства
+                                       left join [project_xbrl].[npo].[balanceDateSPS](dateAdd(day,1,@date)) as [balanceSPS] on [balanceSPS].[ID_SHARER] = [sharer].[ID_SHARER] and [sharer].[ACCOUNT_TYPE] = N'СПС'
+                               option(recompile);
+       
+           set @dateTo = @date;
+           set @date = dateAdd(Year,-1,@date);
+      end;
 
-			union all
+      select [balance].[yearTransaction],[sharer].[yearEffective]
+                  ,[sharer].[ACCOUNT_TYPE],[sharer].[SHARER_TYPE]
+                  ,count(distinct [sharer].[ID_SHARER]) as [countSharer]
+                  ,sum([balance].[VALUE]) as [VALUE]
+                  ,N'Остатки' as [type]
+                  ,nullif('','') as [typeDetail]                          
+                  ,[sharer].[NAME_STATUS]
+                  ,[sharer].[classSharer] 
+                  ,[sharer].[SCHEME_CONTRACT]
+                  ,[sharer].[portfolioInvest]
+                  ,[sharer].[accountModel]
+                  ,[sharer].[CODE_SHARER]
+                  ,[sharer].[yearCohort]
+                  
+      ,[sharer].[SCHEME_CONTRACT_class3]
+      ,[sharer].[portfolioInvest_class3]
+      ,[sharer].[classSharer_class3]
+      ,[sharer].[fund]         
+      
+,nullif(getDate(),getDate()) as [orderDate]
+,coalesce('','') as [orderNumber]
+      ,[sharer].[holdingName]
 
-			select (d.dt - interval '1 year')::date
-			from report_dates d
-			where (d.dt - interval '1 year')::date
-				>= make_date(extract(year from p_start_date)::integer, 12, 31)
-		)
-		select d.dt, extract(year from d.dt)::integer as yeartransaction
-		from report_dates d;
-
-		create unique index on t_dates_fundsource_pds (dt);
-		analyze pg_temp.t_dates_fundsource_pds;
-
-		-- События изменения баланса: +amount в начале и -amount после конца.
-		-- Счетчики отличают отсутствующий баланс от существующего нулевого/NULL.
-		create temp table t_balance_dates_fundsource_pds on commit drop as
-		with events as (
-			select
-				b.sharer_id,
-				e.dt,
-				sum(e.delta) as delta,
-				sum(e.row_delta) as row_delta,
-				sum(e.value_delta) as value_delta
-			from pg_temp.t_balance_fundsource_pds b
-			join pg_temp.t_base_fundsource_pds s on s.sharer_id = b.sharer_id
-			cross join lateral (values
-				(greatest(b.start_date, v_balance_from), coalesce(b.amount, 0),
-					1, case when b.amount is not null then 1 else 0 end),
-				(case when b.end_date < p_end_date then b.end_date + 1 end, -coalesce(b.amount, 0),
-					-1, case when b.amount is not null then -1 else 0 end)
-			) e(dt, delta, row_delta, value_delta)
-			where e.dt is not null
-			group by b.sharer_id, e.dt
-		),
-		owner_balance as (
-			select
-				e.sharer_id,
-				e.dt as dt_from,
-				lead(e.dt, 1, v_end_exclusive) over w as dt_until,
-				case when sum(e.value_delta) over w > 0 then sum(e.delta) over w end as amount,
-				sum(e.row_delta) over w as active_rows
-			from events e
-			window w as (partition by e.sharer_id order by e.dt)
-		)
-		select b.sharer_id, d.yeartransaction, b.amount
-		from owner_balance b
-		join pg_temp.t_dates_fundsource_pds d on d.dt >= b.dt_from and d.dt < b.dt_until
-		where b.active_rows > 0;
-
-		create unique index on t_balance_dates_fundsource_pds (sharer_id, yeartransaction);
-		analyze pg_temp.t_balance_dates_fundsource_pds;
-
-		return query
-			select
-				b.yeartransaction,
-				s.yeareffective,
-				s.fundowner,
-				ps.scheme_contract,
-				ps.portfolioinvest,
-				count(distinct b.sharer_id)::integer as countaccount,
-				sum(b.amount)::numeric as value
-			from pg_temp.t_base_fundsource_pds s
-			left join pg_temp.t_balance_dates_fundsource_pds b on b.sharer_id = s.sharer_id
-			left join pg_temp.t_scheme_fundsource_pds ps on ps.sharer_id = s.sharer_id
-			group by b.yeartransaction, s.yeareffective, s.fundowner, ps.scheme_contract, ps.portfolioinvest
-			order by 1, 2, 3, 4, 5;
-
-		drop table pg_temp.t_balance_dates_fundsource_pds, pg_temp.t_dates_fundsource_pds,
-			pg_temp.t_scheme_fundsource_pds, pg_temp.t_base_fundsource_pds,
-			pg_temp.t_balance_period_fundsource_pds, pg_temp.t_balance_fundsource_pds,
-			pg_temp.t_tx_fundsource_pds, pg_temp.t_accounts_fundsource_pds,
-			pg_temp.t_scope_fundsource_pds;
-	end;
-$function$
-;
+      from #listSharer as [sharer] 
+                     left join #balanceYear as [balance] on [balance].[ID_SHARER] = [sharer].[ID_SHARER]
+       group by [balance].[yearTransaction],[sharer].[yearEffective],[sharer].[NAME_STATUS],[sharer].[ACCOUNT_TYPE],[sharer].[SHARER_TYPE]
+                      ,[sharer].[classSharer] ,[sharer].[SCHEME_CONTRACT] ,[sharer].[portfolioInvest] ,[sharer].[accountModel],[sharer].[CODE_SHARER],[sharer].[yearCohort]
+                      ,[sharer].[SCHEME_CONTRACT_class3],[sharer].[portfolioInvest_class3],[sharer].[classSharer_class3],[sharer].[fund],[sharer].[holdingName]
+     option(recompile);
+end;       
+---------
+-------------
+END TRY
+-------------
+BEGIN CATCH  
+    select  
+         ERROR_NUMBER() AS ErrorNumber  
+        ,ERROR_SEVERITY() AS ErrorSeverity  
+        ,ERROR_STATE() AS ErrorState  
+        ,ERROR_PROCEDURE() AS ErrorProcedure  
+        ,ERROR_LINE() AS ErrorLine  
+        ,ERROR_MESSAGE() AS ErrorMessage;  
+END CATCH;  
+------------------
+GO
