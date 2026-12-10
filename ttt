@@ -1,271 +1,481 @@
-/****** Object: Procedure [class].[transactionPDSYear] Script Date: 09.12.2026 18:15:13 ******/
-USE [project_xbrl];
-GO
-IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[class].[transactionPDSYear]') AND type IN (N'P', N'RF', N'PC'))
-BEGIN
-DROP PROCEDURE [class].[transactionPDSYear];
-END
-GO
+CREATE OR REPLACE FUNCTION actuary.get_transaction_pds_year(
+	p_name_in_pfr text,
+	p_start_date date,
+	p_end_date date,
+	p_type text default 'Движение'
+)
+ RETURNS TABLE(
+	yeartransaction integer,
+	code_sharer text,
+	code_contract text,
+	name_status text,
+	type text,
+	typedetail text,
+	value numeric,
+	orderdate date,
+	ordernumber text
+)
+ LANGUAGE plpgsql
+AS $function$
+	declare
+		v_name_in_pfr text;
+		v_end_exclusive date;
+		v_balance_from date;
+	begin
+		if p_type is null or p_type not in ('Движение', 'Доход', 'Остатки') then
+			raise exception 'Неизвестный режим расчета: %', p_type;
+		end if;
 
-SET ANSI_NULLS ON;
-GO
-SET QUOTED_IDENTIFIER ON;
-GO
-CREATE PROCEDURE [class].[transactionPDSYear](@startDate date, @endDate date,@type varchar(21) = 'Движение' ,@fundOwner varchar(150)) as
-BEGIN TRY
----------
---ПДС Операции по пенс.счёту
--- в году
---за период @startDate and @endDate
----------------------------------------------------------------
-set nocount on;
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Список счетов    
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-if object_id('tempdb..#listSharerPDS') is not null drop table #listSharerPDS;    
-select distinct
-sharer].[ID_SHARER
-,[sharer].[ID_CONTRACT]
-,[sharer].[CODE_SHARER]
-,[contract].[CODE] as [CODE_CONTRACT]
-,concat('',[status].[ORDER_STATUS],'. ',[status].[NAME_STATUS]) as [NAME_STATUS]
+		if p_start_date is null or p_end_date is null then
+			raise exception 'Inputs dates is NULL';
+		end if;
 
---,[model].[VALUE] as [accountModel]
---,[scheme].[SCHEME_CONTRACT] as [SCHEME_CONTRACT]
---,[scheme].[portfolioInvest] as [portfolioInvest] --Стратегия инвестирования
---,[sharer].[FUND_SOURCE] as [FUND] --Фонд, заключивший договор
+		if p_start_date > p_end_date then
+			raise exception 'Дата начала периода больше даты окончания';
+		end if;
 
-into #listSharerPDS                            
-from [project_xbrl].[pds].[registrSharer]() as [sharer]
+		v_name_in_pfr := nullif(p_name_in_pfr, '');
+		v_end_exclusive := p_end_date + 1;
+		v_balance_from := p_start_date - 1;
 
-        join [project_xbrl].[pds].[registrContract]() as [contract] on [sharer].[ID_CONTRACT] = [contract].[ID_CONTRACT]
-        left join [project_xbrl].[pds].[statusSharerDate](@endDate) as [status] on [status].[ID_SHARER] = [sharer].[ID_SHARER]
-        
---        left join [project_xbrl].[pds].[schemeSharerDate] (@endDate) as [scheme] on [scheme].[ID_SHARER] = [sharer].[ID_SHARER]
---        left join [project_xbrl].[pds].[modelDate](@endDate) as [model] on [model].[ID_SHARER] = [sharer].[ID_SHARER]
+		drop table if exists pg_temp.t_mapping_transaction_year_pds;
+		drop table if exists pg_temp.t_movements_transaction_year_pds;
+		drop table if exists pg_temp.t_documents_transaction_year_pds;
 
-        left join [project_xbrl].[pds].[balanceDate](dateAdd(day,-1,@startDate)) as [balanceStart] on [balanceStart].[ID_SHARER] = [sharer].[ID_SHARER]
-        left join [project_xbrl].[pds].[balanceDate](@endDate) as [balanceEnd] on [balanceEnd].[ID_SHARER] = [sharer].[ID_SHARER]
+		-- Повторный вызов в одной транзакции.
+		drop table if exists pg_temp.t_scope_transaction_year_pds;
+		drop table if exists pg_temp.t_accounts_transaction_year_pds;
+		drop table if exists pg_temp.t_tx_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_period_transaction_year_pds;
+		drop table if exists pg_temp.t_base_transaction_year_pds;
+		drop table if exists pg_temp.t_dates_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_dates_transaction_year_pds;
 
-where [sharer].[FUND_SOURCE] = coalesce(@fundOwner,[sharer].[FUND_SOURCE] ) and
-         not (
-                         coalesce([balanceStart].[VALUE],0) = 0                                            
-                     and coalesce([balanceEnd].[VALUE],0) = 0
-                     and [sharer].[ID_SHARER] not in (select [transaction].[ID_SHARER] from [project_xbrl].[pds].[transaction] () as [transaction] where [transaction].[VALUE_DATE] between @startDate and @endDate)
-                     and [sharer].[ID_SHARER] not in (
-                                                                         select [statusSharer].[ID_SHARER]
-                                                                         from [project_xbrl].[pds].[statusSharerDate](@startDate) as [statusSharer]
-                                                                         where [statusSharer].[NAME_STATUS] in (N'Открыт',N'Действует',N'ПериодВыплат',N'ПодготовкаКЗакрытию')
-                                                                         union all
-                                                                         select [statusSharer].[ID_SHARER]
-                                                                         from [project_xbrl].[pds].[statusSharer]() as [statusSharer]
-                                                                         where [statusSharer].[NAME_STATUS] in (N'Открыт',N'Действует')
-                                                                                 and [statusSharer].[VALUE_DATE] between @startDate and @endDate
-                                                                     )
-                )
-option(Recompile);
+		-- Область загрузки до отбора по балансам, проводкам и статусам.
+		create temp table t_scope_transaction_year_pds on commit drop as
+		select
+			s.id as sharer_id,
+			s.contract_id,
+			s.code_1c::text as code_sharer,
+			c.code_1c::text as code_contract
+		from ourpension.sharer s
+		join ourpension.contract c on c.id = s.contract_id
+		left join ourpension.fund f on f.id = c.fund_id
+		where c.service_type = 'PDS'
+			and (v_name_in_pfr is null or f.name_in_pfr = v_name_in_pfr);
 
-create index [idx_listSharerPDS] on #listSharerPDS ([ID_SHARER]);
+		create unique index on t_scope_transaction_year_pds (sharer_id);
+		analyze pg_temp.t_scope_transaction_year_pds;
 
-------------------------------------------------------
-if @type = N'Движение'
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-begin
-             if object_id('tempdb..#data') is not null drop table #data;    
+		create temp table t_accounts_transaction_year_pds on commit drop as
+		select a.id as account_id, s.sharer_id
+		from pg_temp.t_scope_transaction_year_pds s
+		join back_office.account a on a.owner_sharer_id = s.sharer_id;
 
-             select
-             year(transaction].[VALUE_DATE]) as [yearTransaction
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
+		create unique index on t_accounts_transaction_year_pds (account_id);
+		analyze pg_temp.t_accounts_transaction_year_pds;
 
-             ,[operationType_XBRL].[XBRL_258] as [type]
-             ,[operationType_XBRL].[NAME] as [typeDetail]
+		-- Сохраняем исходные проводки без классификации и без потери второй стороны.
+		create temp table t_tx_transaction_year_pds on commit drop as
+		select
+			t.id as transaction_id,
+			t.operation_id,
+			t.effective_date,
+			t.value,
+			t.credit_account_id,
+			t.debit_account_id,
+			ca.sharer_id as credit_sharer_id,
+			da.sharer_id as debit_sharer_id,
+			ot.code::text as operation_code,
+			ot.name::text as typedetail,
+			(o.approved is not null and o.deleted is null and o.revoked is null) as is_posted
+		from back_office.transaction t
+		left join back_office.operation o on o.id = t.operation_id
+		left join back_office.operation_type ot on ot.id = o.operation_type_id
+		left join pg_temp.t_accounts_transaction_year_pds ca on ca.account_id = t.credit_account_id
+		left join pg_temp.t_accounts_transaction_year_pds da on da.account_id = t.debit_account_id
+		where t.effective_date >= p_start_date
+			and t.effective_date < v_end_exclusive
+			and (ca.sharer_id is not null or da.sharer_id is not null);
 
-             ,coalesce([orderIn].[date],[orderOut].[date]) as [orderDate]
-             ,coalesce([orderIn].[number],[orderOut].[number]) as [orderNumber]
+		create unique index on t_tx_transaction_year_pds (transaction_id);
+		create index on t_tx_transaction_year_pds (credit_sharer_id);
+		create index on t_tx_transaction_year_pds (debit_sharer_id);
+		analyze pg_temp.t_tx_transaction_year_pds;
 
-             ,sum([transaction].[SIGN_VALUE] * [transaction].[VALUE]) as [VALUE]
+		-- Одно чтение balance. Концы интервалов включительны.
+		-- Не разбиваем по мнемоникам: суммируются все счета участника.
+		create temp table t_balance_transaction_year_pds on commit drop as
+		select
+			a.sharer_id,
+			b.start_date,
+			b.end_date,
+			sum(b.total_credit - b.total_debit) as amount
+		from back_office.balance b
+		join pg_temp.t_accounts_transaction_year_pds a on a.account_id = b.account_id
+		where b.start_date <= p_end_date
+			and b.end_date >= v_balance_from
+		group by a.sharer_id, b.start_date, b.end_date;
 
-             into #data
-             from [project_xbrl].[pds].[transaction]() as [transaction]
-                                    join [project_xbrl].[pds].[operationType_XBRL] as [operationType_XBRL] on [transaction].[CODE_OPERATION] = [operationType_XBRL].[CODE]
-                                                         and coalesce([operationType_XBRL].[XBRL_258],'') != ''
-                                    join #listSharerPDS as [sharer] on [transaction].[ID_SHARER] = [sharer].[ID_SHARER]
-                                                                                                                    
-                         --п/п Входящие                    
-                                left join (
-                                                 select [order].[npo_agreement_id],max([orderIn].[npo_entry_contribution_payment_id]) as [npo_entry_contribution_payment_id]
-                                                 ,cast([order].[date] as date) as [date]
-                                                 ,max([order].[PP_number]) as [number]
-                                                 from [mDWH4].[DWH].[npf].[npo_income_payment_order] as [order] with (nolock)
-                                                             join (select distinct [npo_entry_contribution_payment_id],[npo_entry_contribution_document]
-                                                                     from [mDWH4].[DWH].[npf].[npo_entry_contribution_payment_table_part] with (nolock)
-                                                                     ) as [orderIn] on [orderIn].[npo_entry_contribution_document] = [order].[npo_income_payment_order_id]
-                                                 where cast( [order].[date] as date) between @startDate and @endDate
-                                                 group by [order].[npo_agreement_id],cast([order].[date] as date)
-                                                ) as [orderIn] on [sharer].[ID_CONTRACT] = [orderIn].[npo_agreement_id]
-                                                                     and [orderIn].[date] = [transaction].[VALUE_DATE]
-                                                                     and [orderIn].[npo_entry_contribution_payment_id] = [transaction].[ID_DOCUMENT]
-                                --п/п Исходящие            
-                                left join (
-                                                 select distinct [order].[npo_outcome_payment_order_id]
-                                                 ,cast([order].[outcoming_document_date] as date) as [date]
-                                                 ,[order].[outcoming_document_number] as [number]
-                                                 from [DWH].[npf].[npo_outcome_payment_order] as [order] with (nolock)
-                                                 where cast( [order].[date] as date) between @startDate and @endDate
-                                                ) as [orderOut] on [orderOut].[npo_outcome_payment_order_id] = [transaction].[ID_DOCUMENT]
-                                            
-             where [transaction].[VALUE_DATE] between @startDate and @endDate
+		create index on t_balance_transaction_year_pds (sharer_id, start_date, end_date);
+		analyze pg_temp.t_balance_transaction_year_pds;
 
-             group by
-             year([transaction].[VALUE_DATE])
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
+		create temp table t_balance_period_transaction_year_pds on commit drop as
+		select
+			b.sharer_id,
+			sum(b.amount) filter (
+				where b.start_date <= v_balance_from and b.end_date >= v_balance_from
+			) as balance_start,
+			sum(b.amount) filter (
+				where b.start_date <= p_end_date and b.end_date >= p_end_date
+			) as balance_end
+		from pg_temp.t_balance_transaction_year_pds b
+		where (b.start_date <= v_balance_from and b.end_date >= v_balance_from)
+			or (b.start_date <= p_end_date and b.end_date >= p_end_date)
+		group by b.sharer_id;
 
-             ,[operationType_XBRL].[XBRL_258]
-             ,[operationType_XBRL].[NAME]
+		create unique index on t_balance_period_transaction_year_pds (sharer_id);
+		analyze pg_temp.t_balance_period_transaction_year_pds;
 
-             ,coalesce([orderIn].[date],[orderOut].[date])
-             ,coalesce([orderIn].[number],[orderOut].[number])
-             option(recompile);
+		create temp table t_base_transaction_year_pds on commit drop as
+		select
+			s.*,
+			last_end_ssh.code::text as name_status -- Здесь можно добавить CASE с подписями статусов.
+		from pg_temp.t_scope_transaction_year_pds s
+		left join pg_temp.t_balance_period_transaction_year_pds b on b.sharer_id = s.sharer_id
+		left join lateral (
+			select ssh.code
+			from ourpension.sharer_statuses_history ssh
+			where ssh.sharer_id = s.sharer_id
+				and ssh.status_date < v_end_exclusive
+			order by ssh.status_date desc, ssh.id desc
+			limit 1
+		) last_end_ssh on true
+		left join lateral (
+			select ssh.code
+			from ourpension.sharer_statuses_history ssh
+			where ssh.sharer_id = s.sharer_id
+				and ssh.status_date < p_start_date + 1
+			order by ssh.status_date desc, ssh.id desc
+			limit 1
+		) last_before_ssh on true
+		where coalesce(b.balance_start, 0) <> 0
+			or coalesce(b.balance_end, 0) <> 0
+			or exists (
+				select 1
+				from pg_temp.t_tx_transaction_year_pds tx
+				where tx.credit_sharer_id = s.sharer_id or tx.debit_sharer_id = s.sharer_id
+			)
+			or last_before_ssh.code in ('KA0', 'LA0', 'MA0')
+			or exists (
+				select 1
+				from ourpension.sharer_statuses_history ssh
+				where ssh.sharer_id = s.sharer_id
+					and ssh.code in ('MA0', 'KA0')
+					and ssh.status_date >= p_start_date
+					and ssh.status_date < v_end_exclusive
+			);
 
-             select
-             [yearTransaction]
-             ,[CODE_SHARER]
-             ,[CODE_CONTRACT]
-             ,[NAME_STATUS]
+		create unique index on t_base_transaction_year_pds (sharer_id);
+		analyze pg_temp.t_base_transaction_year_pds;
 
-             ,[type]
-             ,[typeDetail]
+		if p_type = 'Остатки' then
+			create temp table t_dates_transaction_year_pds on commit drop as
+			with recursive report_dates as (
+				select p_end_date as dt
 
-             ,sum([VALUE]) as [VALUE]
-             ,max(case when coalesce([VALUE],0) != 0 then [orderDate] end) as [orderDate]
-             ,max(case when coalesce([VALUE],0) != 0 then [orderNumber] end ) as [orderNumber]
+				union all
 
-             from #data as [sharer]
-            
-             group by [yearTransaction]
-             ,[CODE_SHARER]
-             ,[CODE_CONTRACT]
-             ,[NAME_STATUS]
-             ,[type]
-             ,[typeDetail]
-            
-             option(recompile);
+				select (d.dt - interval '1 year')::date
+				from report_dates d
+				where (d.dt - interval '1 year')::date
+					>= make_date(extract(year from p_start_date)::integer, 12, 31)
+			)
+			select d.dt, extract(year from d.dt)::integer as yeartransaction
+			from report_dates d;
 
-end;
-------------------------------------------------------
-/*end if @type = N'Движение' */
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+			create unique index on t_dates_transaction_year_pds (dt);
+			analyze pg_temp.t_dates_transaction_year_pds;
 
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-if @type = N'Доход'
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-begin
-             select
-             year(transaction].[VALUE_DATE]) as [yearTransaction
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
+			-- События изменения баланса: +amount в начале и -amount после конца.
+			-- Счетчики отличают отсутствующий баланс от существующего нулевого/NULL.
+			create temp table t_balance_dates_transaction_year_pds on commit drop as
+			with events as (
+				select
+					b.sharer_id,
+					e.dt,
+					sum(e.delta) as delta,
+					sum(e.row_delta) as row_delta,
+					sum(e.value_delta) as value_delta
+				from pg_temp.t_balance_transaction_year_pds b
+				join pg_temp.t_base_transaction_year_pds s on s.sharer_id = b.sharer_id
+				cross join lateral (values
+					(greatest(b.start_date, v_balance_from), coalesce(b.amount, 0),
+						1, case when b.amount is not null then 1 else 0 end),
+					(case when b.end_date < p_end_date then b.end_date + 1 end, -coalesce(b.amount, 0),
+						-1, case when b.amount is not null then -1 else 0 end)
+				) e(dt, delta, row_delta, value_delta)
+				where e.dt is not null
+				group by b.sharer_id, e.dt
+			),
+			owner_balance as (
+				select
+					e.sharer_id,
+					e.dt as dt_from,
+					lead(e.dt, 1, v_end_exclusive) over w as dt_until,
+					case when sum(e.value_delta) over w > 0 then sum(e.delta) over w end as amount,
+					sum(e.row_delta) over w as active_rows
+				from events e
+				window w as (partition by e.sharer_id order by e.dt)
+			)
+			select b.sharer_id, d.yeartransaction, b.amount
+			from owner_balance b
+			join pg_temp.t_dates_transaction_year_pds d on d.dt >= b.dt_from and d.dt < b.dt_until
+			where b.active_rows > 0;
 
-             ,N'ИД' as [type]
-             ,[operationType_XBRL].[NAME] as [typeDetail]
+			create unique index on t_balance_dates_transaction_year_pds (sharer_id, yeartransaction);
+			analyze pg_temp.t_balance_dates_transaction_year_pds;
+			return query
+			select
+				b.yeartransaction,
+				s.code_sharer,
+				s.code_contract,
+				s.name_status,
+				'Остатки'::text,
+				null::text,
+				sum(b.amount)::numeric,
+				null::date,
+				null::text
+			from pg_temp.t_base_transaction_year_pds s
+			join pg_temp.t_balance_dates_transaction_year_pds b on b.sharer_id = s.sharer_id
+			group by b.yeartransaction, s.code_sharer, s.code_contract, s.name_status;
+		else
 
-             ,sum([transaction].[SIGN_VALUE] * [transaction].[VALUE]) as [VALUE]
-             ,nullif(getDate(),getDate()) as [orderDate]
-             ,nullif('','') as [orderNumber]
+			-- МАППИНГ ДЛЯ АКТУАЛИЗАЦИИ.
+			-- operation_code — back_office.operation_type.code.
+			-- direction — сторона счета участника ('credit' / 'debit').
+			-- sign_value — множитель исходной t.value. Отрицательные сторно сохраняются.
+			-- report_type — предварительный аналог XBRL_258, названия уточнить.
+			-- include_in_report — включить/отключить правило без удаления строки.
+			-- Одно правило на пару (operation_code, direction), без соединения по ID 1С.
+			create temp table t_mapping_transaction_year_pds on commit drop as
+			select m.*
+			from (values
+				('PDS_DEPOSIT_ENROLLMENT', 'credit', 1, 'Сберегательные взносы', true, ''),
+				('PDS_DEPOSIT_ENROLLMENT_FOR_EMPLOYER', 'credit', 1, 'Сберегательные взносы', true, ''),
+				('PDS_SAVINGS_CONTRIB_RETURN', 'debit', -1, 'Сберегательные взносы', true, ''),
+				('PDS_OPS_ENROLLMENT_PDS', 'credit', 1, 'Единовременные взносы', true, 'Как в АФ ПДС. Сверить операции обеих сторон перевода из ОПС.'),
+				('PDS_OPS_ENROLLMENT_OPS', 'credit', 1, 'Единовременные взносы', true, 'Как в АФ ПДС. Сверить операции обеих сторон перевода из ОПС.'),
+				('PDS_ENROLLMENT_RETURN_OPS', 'debit', -1, 'Единовременные взносы', true, 'Предварительно по названию возврата ЕВ ПДС в СПН.'),
+				('PDS_DEPOSIT_ENROLLMENT_CONTRIBUTIONS', 'credit', 1, 'Бонусные взносы', true, ''),
+				('PDS_GOS_ENROLLMENT', 'credit', 1, 'Стимулирующие взносы', true, ''),
+				('PDS_PENSION_INVESTMENT_REVENUE_ENROLLMENT', 'credit', 1, 'Результат размещения пенсионных резервов', true, ''),
+				('PDS_EV_PAYMENT', 'debit', -1, 'Единовременная выплата', true, ''),
+				('PDS_NDFL_LUMP_SUM_PAYMENT', 'debit', -1, 'Единовременная выплата', true, ''),
+				('PDS_ADDITIONAL_PAYMENT_EV', 'debit', -1, 'Единовременная выплата', true, ''),
+				('PDS_SECOND_PAYMENT_EV', 'debit', -1, 'Единовременная выплата', true, ''),
+				('PDS_RETURN_LUMP_SUM_PAYMENT', 'credit', 1, 'Единовременная выплата', true, ''),
+				('PDS_RETURN_NDFL_LUMP_SUM', 'credit', 1, 'Единовременная выплата', true, ''),
+				('PDS_PERIODIC_PAYMENT', 'debit', -1, 'Срочная выплата', true, ''),
+				('PDS_NDFL_PERIODIC_PAYMENT', 'debit', -1, 'Срочная выплата', true, ''),
+				('PDS_RETURN_PERIODIC_PAYMENT', 'credit', 1, 'Срочная выплата', true, ''),
+				('PDS_RETURN_NDFL_PERIODIC', 'credit', 1, 'Срочная выплата', true, ''),
+				('PDS_PENSION_PAYMENT', 'debit', -1, 'Пожизненная выплата', true, 'PDS_PAYMENT_PV условно отнесен к пожизненным выплатам. Уточнить историческое назначение.'),
+				('PDS_NDFL_PENSION_PAYMENT', 'debit', -1, 'Пожизненная выплата', true, 'PDS_PAYMENT_PV условно отнесен к пожизненным выплатам. Уточнить историческое назначение.'),
+				('PDS_PAYMENT_PV', 'debit', -1, 'Пожизненная выплата', true, 'PDS_PAYMENT_PV условно отнесен к пожизненным выплатам. Уточнить историческое назначение.'),
+				('PDS_RETURN_PENSION_PAYMENT', 'credit', 1, 'Пожизненная выплата', true, ''),
+				('PDS_REDEMPTION_PAYMENT', 'debit', -1, 'Выкупная сумма', true, ''),
+				('PDS_NDFL_REDEMPTION_PAYMENT', 'debit', -1, 'Выкупная сумма', true, ''),
+				('PDS_ADDITIONAL_PAYMENT_REDEMPTION', 'debit', -1, 'Выкупная сумма', true, ''),
+				('PDS_REP_PAYMENT_TERMINATED', 'debit', -1, 'Выкупная сумма', true, ''),
+				('PDS_RETURN_REDEMPTION_SUM', 'credit', 1, 'Выкупная сумма', true, ''),
+				('PDS_RETURN_NDFL_REDEMPTION', 'credit', 1, 'Выкупная сумма', true, ''),
+				('PDS_REDEMPTION_LIFELONG_PAYMENT', 'debit', -1, 'Выкупная сумма ОЖС (лечение)', true, 'Для двух кодов НДФЛ проверить мнемоники и отсутствие повторного отражения.'),
+				('PDS_NDFL_REDEMPTION_LIFELONG', 'debit', -1, 'Выкупная сумма ОЖС (лечение)', true, 'Для двух кодов НДФЛ проверить мнемоники и отсутствие повторного отражения.'),
+				('PDS_NDFL_REDEMPTION_LIFELONG_PAYMENT', 'debit', -1, 'Выкупная сумма ОЖС (лечение)', true, 'Для двух кодов НДФЛ проверить мнемоники и отсутствие повторного отражения.'),
+				('PDS_RETURN_REDEMPTION_LIFELONG', 'credit', 1, 'Выкупная сумма ОЖС (лечение)', true, ''),
+				('PDS_RETURN_NDFL_REDEMPTION_LIFELONG', 'credit', 1, 'Выкупная сумма ОЖС (лечение)', true, ''),
+				('PDS_REDEMPTION_REDEMPTION_LOSS', 'debit', -1, 'Выкупная сумма ОЖС (потеря кормильца)', true, 'Два кода НДФЛ оставлены отдельными. Проверить реальные проводки.'),
+				('PDS_NDFL_REDEMPTION_LOSS', 'debit', -1, 'Выкупная сумма ОЖС (потеря кормильца)', true, 'Два кода НДФЛ оставлены отдельными. Проверить реальные проводки.'),
+				('PDS_NDFL_REDEMPTION_REDEMPTION_LOSS', 'debit', -1, 'Выкупная сумма ОЖС (потеря кормильца)', true, 'Два кода НДФЛ оставлены отдельными. Проверить реальные проводки.'),
+				('PDS_RETURN_NDFL_REDEMPTION_LOSS', 'credit', 1, 'Выкупная сумма ОЖС (потеря кормильца)', true, ''),
+				('PDS_REDEMPTION_PAYMENT_TO_NPF', 'debit', -1, 'Перевод выкупной суммы в другой НПФ', true, ''),
+				('PDS_SUCCESSOR_PAYMENT', 'debit', -1, 'Выплаты правопреемникам', true, ''),
+				('PDS_NDFL_SUCCESSOR_PAYMENT', 'debit', -1, 'Выплаты правопреемникам', true, ''),
+				('PDS_ADDITIONAL_PAYMENT_PP', 'debit', -1, 'Выплаты правопреемникам', true, ''),
+				('PDS_INHERITED_SUM_PAYMENT', 'debit', -1, 'Выплаты правопреемникам', true, ''),
+				('PDS_RETURN_SUCCESSOR_PAYMENT', 'credit', 1, 'Выплаты правопреемникам', true, ''),
+				('PDS_RETURN_NDFL_SUCCESSOR', 'credit', 1, 'Выплаты правопреемникам', true, ''),
+				('PDS_SECOND_PAYMENT', 'debit', -1, 'Прочие выплаты', true, 'Общий код повторной выплаты. При необходимости уточнить вид выплаты.'),
+				('SECOND_PAYMENT', 'debit', -1, 'Прочие выплаты', true, 'Общий код повторной выплаты. При необходимости уточнить вид выплаты.'),
+				('PDS_RETURN_PAYMENT', 'credit', 1, 'Прочие выплаты', true, 'Общий возврат. Группа выбрана предварительно.'),
+				('PDS_OVERPAYMENT_RETURN', 'credit', 1, 'Прочие выплаты', true, 'Общий возврат. Группа выбрана предварительно.'),
+				('PDS_WITHHOLDING_UNDER_WRIT_EXECUTION', 'debit', -1, 'Прочие выплаты', true, ''),
+				('PDS_GUARANTEE_REPLENISHMENT', 'credit', 1, 'Восполнение за счет страхового резерва', true, 'Предварительное соответствие коду 72. GUARANTEE_ENROLLMENT оставлен из АФ, service_type не ограничивается.'),
+				('GUARANTEE_ENROLLMENT', 'credit', 1, 'Восполнение за счет страхового резерва', true, 'Предварительное соответствие коду 72. GUARANTEE_ENROLLMENT оставлен из АФ, service_type не ограничивается.'),
+				('PDS_MINIMAL_GUARANTEED_ENROLLMENT', 'credit', 1, 'Начисление минимального гарантированного дохода', true, 'Уточнить группу XBRL для МГД.'),
+				('PDS_TRNSF_TO_INSURED_FUND_DECEASED', 'debit', -1, 'Перевод в страховой резерв', true, ''),
+				('PDS_TRNSF_TO_INSURED_FUND_REDEMPTION', 'debit', -1, 'Перевод в страховой резерв', true, ''),
+				('PDS_TRNSF_TO_INSURED_FUND_SUCCESSOR', 'debit', -1, 'Перевод в страховой резерв', true, ''),
+				('PDS_TRANSFER_FROM_INSURED_FUND_RESERVE', 'credit', 1, 'Перевод из страхового резерва', false, 'Проверить совместно с кодом 72 и гарантийным восполнением. Пока отключено.'),
+				('PDS_PERIODIC_PAYMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_PENSION_PAYMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_REDEMPTION_ENROLLMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_REDEMPTION_ENROLLMENT_LIFELONG', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_REDEMPTION_ENROLLMENT_LOSS', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_REDEMPTION_ENROLLMENT_TO_NPF', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_EV_PAYMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_SUCCESSOR_PAYMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_INHERITED_PAYMENT_CHARGE_FROM_RESERVE', 'credit', 1, 'Начисления выплат', false, 'Начисление. Включать после сверки с выплатами и мнемониками обеих сторон.'),
+				('PDS_TRANSFER_TERM_PENSION_TO_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_PENSION_TO_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_PSD_PENSION_TO_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_REDEMPTION_TO_NPF_TO_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_TO_SUCCESSOR_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_REDEMPTION_TO_RESERVE', 'debit', -1, 'Перевод в резерв выплат', false, 'Внутренний перевод. PDS_TRANSFER_REDEMPTION_TO_RESERVE взят из Excel, на скринах справочника отсутствует.'),
+				('PDS_TRANSFER_OPS', 'debit', -1, 'Переводы ОПС/ПДС', false, 'Уточнить учет вместе с зачислением единовременного взноса.'),
+				('TRANSFER_TO_INSURED_FUND_RESERVE_OPS', 'debit', -1, 'Переводы ОПС/ПДС', false, 'Уточнить учет вместе с зачислением единовременного взноса.'),
+				('PDS_GOS_ENROLLMENT_SAVINGS_ENROLLMENT', 'credit', 1, 'Взносы (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости включить для исторических данных.'),
+				('PDS_OPS_ENROLLMENT', 'credit', 1, 'Взносы (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости включить для исторических данных.'),
+				('PDS_NDFL_PAYMENT_TERMINATED', 'debit', -1, 'Выплаты (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости уточнить группу и включить.'),
+				('PDS_NDFL_PERIODIC_PAYMENT_2', 'debit', -1, 'Выплаты (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости уточнить группу и включить.'),
+				('PDS_PAYMENT_EV', 'debit', -1, 'Выплаты (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости уточнить группу и включить.'),
+				('PDS_PAYMENT_INHERITED', 'debit', -1, 'Выплаты (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости уточнить группу и включить.'),
+				('PDS_PAYMENT_TERMINATED', 'debit', -1, 'Выплаты (исторические коды)', false, 'В справочнике отмечено «Не используется». При необходимости уточнить группу и включить.')
+			) m(operation_code, direction, sign_value, report_type, include_in_report, review_note);
 
-             from [project_xbrl].[pds].[transaction]() as [transaction]
-                                    join [project_xbrl].[pds].[operationType_XBRL] as [operationType_XBRL] on [transaction].[CODE_OPERATION] = [operationType_XBRL].[CODE]
-                                                         and coalesce([operationType_XBRL].[XBRL_258],'') = N'Результат размещения пенсионных резервов'
-                                    join #listSharerPDS as [sharer] on [transaction].[ID_SHARER] = [sharer].[ID_SHARER]
-                                                
-             where [transaction].[VALUE_DATE] between @startDate and @endDate
-                        and day([transaction].[VALUE_DATE]) = 31
-                        and month([transaction].[VALUE_DATE]) = 12
+			create unique index on t_mapping_transaction_year_pds (operation_code, direction);
+			analyze pg_temp.t_mapping_transaction_year_pds;
 
-             group by
-             year([transaction].[VALUE_DATE])
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
-             ,[operationType_XBRL].[NAME]
+			-- Обе стороны читаются из кэша. Маппинг определяет, какая входит в отчет.
+			create temp table t_movements_transaction_year_pds on commit drop as
+			select
+				s.sharer_id,
+				tx.operation_id,
+				tx.effective_date::date as effective_date,
+				extract(year from tx.effective_date)::integer as yeartransaction,
+				m.report_type as type,
+				tx.typedetail,
+				(tx.value * m.sign_value)::numeric as amount
+			from pg_temp.t_tx_transaction_year_pds tx
+			cross join lateral (values
+				('credit'::text, tx.credit_sharer_id),
+				('debit'::text, tx.debit_sharer_id)
+			) sd(direction, sharer_id)
+			join pg_temp.t_base_transaction_year_pds s on s.sharer_id = sd.sharer_id
+			join pg_temp.t_mapping_transaction_year_pds m
+				on m.operation_code = tx.operation_code and m.direction = sd.direction
+			where tx.is_posted
+				and m.include_in_report
+				and coalesce(m.report_type, '') <> ''
+				and (
+					p_type = 'Движение'
+					or (
+						m.report_type = 'Результат размещения пенсионных резервов'
+						and extract(month from tx.effective_date) = 12
+						and extract(day from tx.effective_date) = 31
+					)
+				);
 
-             option(recompile);
-end;
-------------------------------------------------------
-/*end if @type = N'Доход' */
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+			create index on t_movements_transaction_year_pds (sharer_id);
+			analyze pg_temp.t_movements_transaction_year_pds;
 
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-if @type = N'Остатки' begin
-------------------------------------------------------------------------------------------------------------------------------------------------------------------
-     declare @date date =@endDate;
-     declare @startDateYear date = cast(concat(cast(year(@startDate) as char(4)),'-12-31') as date);
-    
-     if object_id('tempdb..#balanceYear') is not null drop table #balanceYear;
+			if p_type = 'Доход' then
+				return query
+				select
+					m.yeartransaction,
+					s.code_sharer,
+					s.code_contract,
+					s.name_status,
+					'ИД'::text,
+					m.typedetail,
+					sum(m.amount)::numeric,
+					null::date,
+					null::text
+				from pg_temp.t_movements_transaction_year_pds m
+				join pg_temp.t_base_transaction_year_pds s on s.sharer_id = m.sharer_id
+				group by m.yeartransaction, s.code_sharer, s.code_contract, s.name_status, m.typedetail;
+			else
+				-- Агрегируем документы до соединения с суммами проводок.
+				create temp table t_documents_transaction_year_pds on commit drop as
+				with keys as (
+					select distinct m.operation_id, m.effective_date
+					from pg_temp.t_movements_transaction_year_pds m
+				)
+				select
+					k.operation_id,
+					k.effective_date,
+					coalesce(inc.orderdate, outg.orderdate)::date as orderdate,
+					coalesce(inc.ordernumber, outg.ordernumber)::text as ordernumber
+				from keys k
+				left join lateral (
+					select max(io.date)::date as orderdate, max(io.number::text) as ordernumber
+					from back_office.incoming_order_operation ioo
+					join back_office.incoming_order io on io.id = ioo.incoming_order_id
+					where ioo.operation_id = k.operation_id
+						and io.date >= k.effective_date
+						and io.date < k.effective_date + 1
+				) inc on true
+				left join lateral (
+					select max(oo.date)::date as orderdate, max(oo.number::text) as ordernumber
+					from back_office.outgoing_order_operation ooo
+					join back_office.outgoing_order oo on oo.id = ooo.outgoing_order_id
+					where ooo.operation_id = k.operation_id
+						and oo.date >= p_start_date
+						and oo.date < v_end_exclusive
+				) outg on true;
 
-     select year(@date) asyearTransaction
-     ,[balance].[VALUE] as [VALUE]
-     ,[sharer].[ID_SHARER]
-     into #balanceYear
-     from #listSharerPDS as [sharer]
-             join [project_xbrl].[pds].[balanceDate] (@date) as [balance] on [balance].[ID_SHARER] = [sharer].[ID_SHARER]
-     option(recompile);
-    
-     set @date = dateAdd(Year,-1,@date);
-     while @date >= @startDateYear -- 31 12
-     begin
-             insert into #balanceYear
-                             select year(@date) as [yearTransaction]
-                             ,[balance].[VALUE] as [VALUE]
-                             ,[sharer].[ID_SHARER]
-                             from #listSharerPDS as [sharer]
-                                     join [project_xbrl].[pds].[balanceDate] (@date) as [balance] on [balance].[ID_SHARER] = [sharer].[ID_SHARER]
-                             option(recompile);
-    
-         set @date = dateAdd(Year,-1,@date);
-     end;
+				create unique index on t_documents_transaction_year_pds (operation_id, effective_date);
+				analyze pg_temp.t_documents_transaction_year_pds;
 
-     select
-             [balance].[yearTransaction]
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
-            
-             ,N'Остатки' as [type]
-             ,nullif('','') as [typeDetail]
-            
-             ,sum([balance].[VALUE]) as [VALUE]
-             ,nullif(getDate(),getDate()) as [orderDate]
-             ,nullif('','') as [orderNumber]
+				-- Первая агрегация по реквизитам, затем общий итог.
+				-- Реквизиты обнуленной группы исключаются из MAX, как в MS SQL.
+				return query
+				with data_by_order as (
+					select
+						m.yeartransaction,
+						s.code_sharer,
+						s.code_contract,
+						s.name_status,
+						m.type,
+						m.typedetail,
+						d.orderdate,
+						d.ordernumber,
+						sum(m.amount) as amount
+					from pg_temp.t_movements_transaction_year_pds m
+					join pg_temp.t_base_transaction_year_pds s on s.sharer_id = m.sharer_id
+					left join pg_temp.t_documents_transaction_year_pds d
+						on d.operation_id = m.operation_id and d.effective_date = m.effective_date
+					group by m.yeartransaction, s.code_sharer, s.code_contract, s.name_status,
+						m.type, m.typedetail, d.orderdate, d.ordernumber
+				)
+				select
+					d.yeartransaction,
+					d.code_sharer,
+					d.code_contract,
+					d.name_status,
+					d.type,
+					d.typedetail,
+					sum(d.amount)::numeric,
+					max(d.orderdate) filter (where coalesce(d.amount, 0) <> 0),
+					max(d.ordernumber) filter (where coalesce(d.amount, 0) <> 0)
+				from data_by_order d
+				group by d.yeartransaction, d.code_sharer, d.code_contract, d.name_status, d.type, d.typedetail;
+			end if;
+		end if;
 
-     from #listSharerPDS as [sharer]
-             join #balanceYear as [balance] on [balance].[ID_SHARER] = [sharer].[ID_SHARER]
-     group by [balance].[yearTransaction]
-             ,[sharer].[CODE_SHARER]
-             ,[sharer].[CODE_CONTRACT]
-             ,[sharer].[NAME_STATUS]
-    
-     option(recompile);
-end;    
-------------------------------------------------------
-/*end if @type = N'Остатки' */
-------------------------------------------------------------------------------------------------------------
-
--------------
-END TRY
--------------
-BEGIN CATCH
-    select
-         ERROR_NUMBER() AS ErrorNumber
-        ,ERROR_SEVERITY() AS ErrorSeverity
-        ,ERROR_STATE() AS ErrorState
-        ,ERROR_PROCEDURE() AS ErrorProcedure
-        ,ERROR_LINE() AS ErrorLine
-        ,ERROR_MESSAGE() AS ErrorMessage;
-END CATCH;
-------------------
-GO
+		-- RETURN QUERY накопил результат, собственные временные таблицы можно удалить.
+		drop table if exists pg_temp.t_documents_transaction_year_pds;
+		drop table if exists pg_temp.t_movements_transaction_year_pds;
+		drop table if exists pg_temp.t_mapping_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_dates_transaction_year_pds;
+		drop table if exists pg_temp.t_dates_transaction_year_pds;
+		drop table if exists pg_temp.t_base_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_period_transaction_year_pds;
+		drop table if exists pg_temp.t_balance_transaction_year_pds;
+		drop table if exists pg_temp.t_tx_transaction_year_pds;
+		drop table if exists pg_temp.t_accounts_transaction_year_pds;
+		drop table if exists pg_temp.t_scope_transaction_year_pds;
+	end;
+$function$;
