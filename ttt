@@ -1,3 +1,67 @@
+     -----------------------------------------------------------------------------------------------------
+			if @tableName = 'AF_1301' or @tableName is null
+     -----------------------------------------------------------------------------------------------------
+			begin
+          if object_id('tempdb..#tempAF1301Load') is not null drop table #tempAF1301Load;
+          create table #tempAF1301Load (
+                                   [CODE] nvarchar(50) COLLATE Cyrillic_General_CI_AS 
+                                  ,[SELFNUMBER_CONTRACT] nvarchar(50) COLLATE Cyrillic_General_CI_AS
+                                  ,[CODE_CONTRACT] int
+                                  ,[STATUS_CONTRACT] nvarchar(7) COLLATE Cyrillic_General_CI_AS
+                                  ,[STATUS_PERSON] nvarchar(12) COLLATE Cyrillic_General_CI_AS 
+                                  ,[SEX] nvarchar(1) COLLATE Cyrillic_General_CI_AS 
+                                  ,[BIRTH_DATE] date 
+                                  ,[FUND_OWNER] nvarchar(150) COLLATE Cyrillic_General_CI_AS 
+                                  ,[SIGN_DATE] date 
+                                  ,[GO_EFFECT_DATE] date 
+                                  ,[CLOSE_DATE] date 
+                                  ,[SEGMENT] varchar(7) COLLATE Cyrillic_General_CI_AS 
+                                  ,[BALANCE_VALUE_START] numeric(38, 2) 
+                                  ,[INPAYMENT_VALUE] numeric(38, 2) 
+                                  ,[INPAYMENT_VALUE_SF] numeric(38, 2) 
+                                  ,[INPAYMENT_VALUE_MK] numeric(38, 2) 
+                                  ,[BALANCE_END] numeric(38, 2) 
+                                  ,[BALANCE_END_SF] numeric(38, 2) 
+                                  ,[BALANCE_END_MK] numeric(38, 2) 
+                                  ,[GSS_VALUE] numeric(38, 2) 
+                                  ,[VALUE_INCOME_FIXATION] numeric(38, 2) 
+                                  ,[HORIZON_INVEST_DATE] date 
+                                  ,[NUMBER_YEAR5] int 
+                                  ,[START_DATE_PAY_ACCUM] date 
+                                  ,[EXPECTED_PERIOD] int 
+                                  ,[VALUE_PENSION_ACCUM] numeric(15, 2) 
+                                  ,[BALANCE_VALUE_ACCUM] numeric(38, 2) 
+                                  ,[START_DATE_PAY_PERIOD] date 
+                                  ,[VALUE_PENSION_PERIOD] numeric(15, 2) 
+                                  ,[END_DATE_PAY_PENSION_PERIOD] date 
+                                  ,[BALANCE_VALUE_PERIOD] numeric(38, 2) 
+                                  ,[VALUE_RETURN] numeric(38, 2) 
+                                  ,[SUSPEND_PAY_DATE] date 
+                                  ,[RESTART_PAY_DATE] date 
+                                  ,[AGE] int 
+                                  ,[TYPE_GROUP] nvarchar(2) COLLATE Cyrillic_General_CI_AS 
+                                  ,[startDate] date 
+                                  ,[endDate] date 
+                                  ,[getDate] datetime
+                                  
+                                  ,[valueInpaymentFirst]  numeric(38, 2)
+                                  ,[valueInpaymentFirst_sf]  numeric(38, 2)
+                                  ,[valueInpaymentFirst_mk]  numeric(38, 2)
+                                  ,[dateInpaymentFirst] date
+                                  
+                                   ,[FUND_SOURCE] nvarChar(50)
+                                  
+                                  );
+
+if @fund = 'F'  
+begin 				
+				set @sql = N'
+					select
+						pg.code,
+						pg.selfnumber_contract,
+						pg.code_contract,
+						pg.status_contract,
+						pg.status_person,
 						pg.sex,
 						pg.birth_date,
 						f1.fund_source as FUND_OWNER,
