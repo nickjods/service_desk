@@ -10,7 +10,12 @@
 		            ss.name as last_status_name,
 		            prev_status.code as previous_status_code,
 		            prev_status.status_name as previous_status_name,
-		            coalesce(s.inheritance_type_code, c.inheritance_type_code) as inheritance_type_code
+		            coalesce(s.inheritance_type_code, c.inheritance_type_code) as inheritance_type_code,
+		            case
+		                when s.inheritance_type_code is not null then 'SHARER'
+		                when c.inheritance_type_code is not null then 'CONTRACT'
+		                else null::text
+		            end as inheritance_fallback_source
 		        from ourpension.sharer s
 		        join ourpension.contract c on c.id = s.contract_id
 		        left join lateral (
@@ -534,99 +539,197 @@
 		        left join trans_calc_debit tcd on tcd.id = b.id
 		        left join successors_share ss on ss.id = b.id
 		    ),
+		    coeff_raw as materialized (
+		        select
+		            grc.k1::numeric as k1,
+		            grc.k2::numeric as k2,
+		            grc.k3::numeric as k3,
+		            grc.k4::numeric as k4,
+		            grc.kf::numeric as kf,
+		            grc.details_json::jsonb as details_json,
+		            nullif(btrim(grc.inheritance_on_pay::text), '') as inheritance_on_pay,
+		            nullif(btrim(grc.inheritance_on_accum::text), '') as inheritance_on_accum
+		        from base b
+		        cross join lateral actuary.get_redemption_coeff(
+		            b.id,
+		            '{}'::integer[],
+		            'NPO',
+		            p_calc_date,
+		            'Правопреемники',
+		            null,
+		            null
+		        ) grc
+		        where grc.sharer_id = b.id
+		    ),
+		    coeff_aggregated as (
+		        select
+		            count(*) as source_row_count,
+		            max(r.k1) as k1,
+		            count(distinct r.k1) as k1_value_count,
+		            max(r.k2) as k2,
+		            count(distinct r.k2) as k2_value_count,
+		            max(r.k3) as k3,
+		            count(distinct r.k3) as k3_value_count,
+		            max(r.k4) as k4,
+		            count(distinct r.k4) as k4_value_count,
+		            max(r.kf) as kf,
+		            count(distinct r.kf) as kf_value_count,
+		            case
+		                when bool_or(r.inheritance_on_pay = 'ПредусмотрПериодНакоплИВыплат')
+		                    then 'ПредусмотрПериодНакоплИВыплат'
+		                when bool_or(r.inheritance_on_pay = 'ПредусмотрПериодВыплат')
+		                    then 'ПредусмотрПериодВыплат'
+		                when bool_or(r.inheritance_on_pay = 'НеПредусмотрено')
+		                    then 'НеПредусмотрено'
+		                else max(r.inheritance_on_pay)
+		            end as inheritance_on_pay,
+		            coalesce(bool_or(r.inheritance_on_pay not in (
+		                'ПредусмотрПериодНакоплИВыплат',
+		                'ПредусмотрПериодВыплат',
+		                'НеПредусмотрено'
+		            )), false) as pay_invalid_value,
+		            case
+		                when bool_or(r.inheritance_on_accum = 'ПредусмотрПериодНакоплИВыплат')
+		                    then 'ПредусмотрПериодНакоплИВыплат'
+		                when bool_or(r.inheritance_on_accum = 'ПредусмотрПериодНакопл')
+		                    then 'ПредусмотрПериодНакопл'
+		                when bool_or(r.inheritance_on_accum = 'НеПредусмотрено')
+		                    then 'НеПредусмотрено'
+		                else max(r.inheritance_on_accum)
+		            end as inheritance_on_accum,
+		            coalesce(bool_or(r.inheritance_on_accum not in (
+		                'ПредусмотрПериодНакоплИВыплат',
+		                'ПредусмотрПериодНакопл',
+		                'НеПредусмотрено'
+		            )), false) as accum_invalid_value,
+		            jsonb_agg(r.details_json) as source_details,
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    'k1', r.k1,
+		                    'k2', r.k2,
+		                    'k3', r.k3,
+		                    'k4', r.k4,
+		                    'kf', r.kf,
+		                    'inheritance_on_pay', r.inheritance_on_pay,
+		                    'inheritance_on_accum', r.inheritance_on_accum
+		                )
+		            ), '[]'::jsonb) as source_rows
+		        from coeff_raw r
+		    ),
 		    coeff_params as (
 		        select
-		            coalesce(t.k1, 1)::numeric as k1,
-		            coalesce(t.k2, 1)::numeric as k2,
-		            coalesce(t.k3, 1)::numeric as k3,
-		            coalesce(t.k4, 1)::numeric as k4,
-		            coalesce(t.kf, 1)::numeric as kf,
 		            case
-		                when t.sharer_id is null
+		                when t.k1_value_count > 1 then null::numeric
+		                else coalesce(t.k1, 1)::numeric
+		            end as k1,
+		            case
+		                when t.k2_value_count > 1 then null::numeric
+		                else coalesce(t.k2, 1)::numeric
+		            end as k2,
+		            case
+		                when t.k3_value_count > 1 then null::numeric
+		                else coalesce(t.k3, 1)::numeric
+		            end as k3,
+		            case
+		                when t.k4_value_count > 1 then null::numeric
+		                else coalesce(t.k4, 1)::numeric
+		            end as k4,
+		            case
+		                when t.kf_value_count > 1 then null::numeric
+		                else coalesce(t.kf, 1)::numeric
+		            end as kf,
+		            (
+		                t.k1_value_count > 1 or t.k2_value_count > 1
+		                or t.k3_value_count > 1 or t.k4_value_count > 1
+		                or t.kf_value_count > 1
+		            ) as coeff_conflict,
+		            to_jsonb(array_remove(array[
+		                case when t.k1_value_count > 1 then 'k1'::text end,
+		                case when t.k2_value_count > 1 then 'k2'::text end,
+		                case when t.k3_value_count > 1 then 'k3'::text end,
+		                case when t.k4_value_count > 1 then 'k4'::text end,
+		                case when t.kf_value_count > 1 then 'kf'::text end
+		            ], null::text)) as conflicting_coefficients,
+		            case
+		                when t.source_row_count = 0
 		                    then jsonb_build_object('code', 'REDEMPTION_COEFF_NOT_FOUND')
-		                else t.details_json
+		                when t.source_row_count = 1
+		                    then nullif(t.source_details -> 0, 'null'::jsonb)
+		                else jsonb_build_object('source_details', t.source_details)
 		            end as details_json,
+		            t.source_row_count,
+		            t.source_rows,
 		            t.inheritance_on_pay,
 		            t.inheritance_on_accum,
-		            b.inheritance_type_code
+		            t.pay_invalid_value,
+		            t.accum_invalid_value,
+		            b.inheritance_type_code,
+		            b.inheritance_fallback_source,
+		            (
+		                t.inheritance_on_pay is not null
+		                or t.inheritance_on_accum is not null
+		            ) as use_coeff_inheritance
 		        from base b
-		        left join lateral (
-		            select
-		                grc.sharer_id,
-		                grc.k1,
-		                grc.k2,
-		                grc.k3,
-		                grc.k4,
-		                grc.kf,
-		                grc.details_json,
-		                grc.inheritance_on_pay,
-		                grc.inheritance_on_accum
-		            from actuary.get_redemption_coeff(
-		                b.id,
-		                '{}'::integer[],
-		                'NPO',
-		                p_calc_date,
-		                'Правопреемники',
-		                null,
-		                null
-		            ) grc
-		            where grc.sharer_id = b.id
-		        ) t on true
+		        cross join coeff_aggregated t
 		    ),
 		    inheritance_source as (
 		        select
-		        	case
-			        	when cp.inheritance_type_code is not null then
-			        		case cp.inheritance_type_code
-			        			when 'FULL_INHERITANCE'
-			        				then 'ПредусмотрПериодНакоплИВыплат'
-			        			when 'PAYOUT_INHERITANCE'
-			        				then 'ПредусмотрПериодВыплат'
-			        			when 'INHERITANCE_EXCLUDED'
-			        				then 'НеПредусмотрено'
-			        			else null::text
-			        		end
-			        	else nullif(
-			        		btrim(cp.inheritance_on_pay::text), 
-			        		''
-			        	)
-		        	end as inheritance_on_pay,
-		        	case
-			        	when cp.inheritance_type_code is not null then
-			        		case cp.inheritance_type_code
-			        			when 'FULL_INHERITANCE'
-			        				then 'ПредусмотрПериодНакоплИВыплат'
-			        			when 'FUNDED_INHERITANCE'
-			        				then 'ПредусмотрПериодНакопл'
-			        			when 'INHERITANCE_EXCLUDED'
-			        				then 'НеПредусмотрено'
-			        			else null::text
-			        		end
-			        	else nullif(
-			        		btrim(cp.inheritance_on_accum::text), 
-			        		''
-			        	)
-		        	end as inheritance_on_accum,
+		            case
+		                when cp.use_coeff_inheritance then cp.inheritance_on_pay
+		                else case cp.inheritance_type_code
+		                    when 'FULL_INHERITANCE'
+		                        then 'ПредусмотрПериодНакоплИВыплат'
+		                    when 'PAYOUT_INHERITANCE'
+		                        then 'ПредусмотрПериодВыплат'
+		                    when 'INHERITANCE_EXCLUDED'
+		                        then 'НеПредусмотрено'
+		                    else null::text
+		                end
+		            end as inheritance_on_pay,
+		            case
+		                when cp.use_coeff_inheritance then cp.inheritance_on_accum
+		                else case cp.inheritance_type_code
+		                    when 'FULL_INHERITANCE'
+		                        then 'ПредусмотрПериодНакоплИВыплат'
+		                    when 'FUNDED_INHERITANCE'
+		                        then 'ПредусмотрПериодНакопл'
+		                    when 'INHERITANCE_EXCLUDED'
+		                        then 'НеПредусмотрено'
+		                    else null::text
+		                end
+		            end as inheritance_on_accum,
 		            cp.inheritance_type_code,
-		        	case
-			        	when cp.inheritance_type_code is not null
-			        		then 'CONTRACT'
-			        	else 'PRODUCT_LINE'
-			        end as inheritance_source_type
+		            case
+		                when cp.use_coeff_inheritance then 'PRODUCT_LINE'
+		                when cp.inheritance_type_code is not null then 'CONTRACT'
+		                else 'PRODUCT_LINE'
+		            end as inheritance_source_type,
+		            (cp.use_coeff_inheritance and cp.pay_invalid_value) as pay_invalid_value,
+		            (cp.use_coeff_inheritance and cp.accum_invalid_value) as accum_invalid_value
 		        from coeff_params cp
 		    ),
 		    inheritance_classified as (
 		        select
 		            src.*,
 		            case
-		                when src.inheritance_on_pay = 'ПредусмотрПериодНакоплИВыплат'
-		                 and src.inheritance_on_accum = 'ПредусмотрПериодНакоплИВыплат'
+		                when src.pay_invalid_value or src.accum_invalid_value
+		                    then 'UNRESOLVED'
+		                when src.inheritance_on_pay in (
+		                        'ПредусмотрПериодНакоплИВыплат',
+		                        'ПредусмотрПериодВыплат'
+		                     )
+		                 and src.inheritance_on_accum in (
+		                        'ПредусмотрПериодНакоплИВыплат',
+		                        'ПредусмотрПериодНакопл'
+		                     )
 		                    then 'FULL'
-		                when src.inheritance_on_pay is null
+		                when (src.inheritance_on_pay is null
+		                      or src.inheritance_on_pay = 'НеПредусмотрено')
 		                 and src.inheritance_on_accum = 'ПредусмотрПериодНакопл'
 		                    then 'ACCUM_ONLY'
 		                when src.inheritance_on_pay = 'ПредусмотрПериодВыплат'
-		                 and src.inheritance_on_accum is null
+		                 and (src.inheritance_on_accum is null
+		                      or src.inheritance_on_accum = 'НеПредусмотрено')
 		                    then 'PAY_ONLY'
 		                when coalesce(
 		                        src.inheritance_on_pay,
@@ -659,20 +762,22 @@
 		                else null::boolean
 		            end as on_accum,
 		            (
-		                c.inheritance_on_pay is not null
+		                c.pay_invalid_value
+		                or (c.inheritance_on_pay is not null
 		                and c.inheritance_on_pay not in (
 		                    'ПредусмотрПериодНакоплИВыплат',
 		                    'ПредусмотрПериодВыплат',
 		                    'НеПредусмотрено'
-		                )
+		                ))
 		            ) as pay_conflict,
 		            (
-		                c.inheritance_on_accum is not null
+		                c.accum_invalid_value
+		                or (c.inheritance_on_accum is not null
 		                and c.inheritance_on_accum not in (
 		                    'ПредусмотрПериодНакоплИВыплат',
 		                    'ПредусмотрПериодНакопл',
 		                    'НеПредусмотрено'
-		                )
+		                ))
 		            ) as accum_conflict
 		        from inheritance_classified c
 		    ),
@@ -1166,6 +1271,7 @@
 		            opc.id
 		        from ost_pre_calc opc
 		        cross join coeff_params cp
+		        where not cp.coeff_conflict
 		    ),
 		    calc_ost_by_type as (
 		        select
@@ -1311,15 +1417,18 @@
 		        cross join refund_aggregates ra
 		        cross join lateral (
 		            select
-		                greatest(
-		                    0,
-		                    cp1.k1 * coalesce(cp.s_vznos, 0)
-		                    + cp1.k2 * (coalesce(cp.s_dd, 0) + coalesce(cp.s_vosp, 0))
-		                    + cp1.k3 * coalesce(cp.s_mgd, 0)
-		                    - cp1.k4 * coalesce(cp.s_vypl, 0)
-		                    - cp1.k4 * coalesce(cp.s_perevod, 0)
-		                ) * cp1.kf
-		                + coalesce(ra.redemption_refunds, 0) as s_vykup_full
+		                case
+		                    when cp1.coeff_conflict then null::numeric
+		                    else greatest(
+		                        0,
+		                        cp1.k1 * coalesce(cp.s_vznos, 0)
+		                        + cp1.k2 * (coalesce(cp.s_dd, 0) + coalesce(cp.s_vosp, 0))
+		                        + cp1.k3 * coalesce(cp.s_mgd, 0)
+		                        - cp1.k4 * coalesce(cp.s_vypl, 0)
+		                        - cp1.k4 * coalesce(cp.s_perevod, 0)
+		                    ) * cp1.kf
+		                    + coalesce(ra.redemption_refunds, 0)
+		                end as s_vykup_full
 		        ) v
 		    ),
 		    sr_npo_prepare as (
@@ -1337,6 +1446,7 @@
 		        select
 		            case
 		                when idec.use_standard_redemption
+		                 and cv.s_vykup_without_share is not null
 		                    then greatest(
 		                        0,
 		                        sr.raw_balance - coalesce(cv.s_vykup_without_share, 0)
@@ -1446,11 +1556,11 @@
 		            from actuary.round_calc_res(v_round_type, cp.s_perevod, v_service_type) r
 		        ), 0)::numeric,
 		        null::numeric as s_finrez,
-		        coalesce(cp1.k1, 0)::numeric,
-		        coalesce(cp1.k2, 0)::numeric,
-		        coalesce(cp1.k3, 0)::numeric,
-		        coalesce(cp1.k4, 0)::numeric,
-		        coalesce(cp1.kf, 0)::numeric,
+		        cp1.k1::numeric,
+		        cp1.k2::numeric,
+		        cp1.k3::numeric,
+		        cp1.k4::numeric,
+		        cp1.kf::numeric,
 		        cp.d::numeric,
 		        jsonb_build_object(
 		            'credit_included',
@@ -1470,12 +1580,18 @@
 		                's_vykup_without_share', coalesce(sr.s_vykup_without_share, 0),
 		                'share_applied', false,
 		                'calculation_performed', idec.use_standard_redemption
+		                    and not cp1.coeff_conflict
 		            ),
 		            'inheritance',
 		            jsonb_build_object(
 		                'inheritance_on_pay', idec.inheritance_on_pay,
 		                'inheritance_on_accum', idec.inheritance_on_accum,
 		                'inheritance_source_type', idec.inheritance_source_type,
+		                'inheritance_source_actual', case
+		                    when cp1.use_coeff_inheritance then 'GET_REDEMPTION_COEFF'
+		                    else cp1.inheritance_fallback_source
+		                end,
+		                'inheritance_fallback_source', cp1.inheritance_fallback_source,
 		                'inheritance_type_code', idec.inheritance_type_code,
 		                'on_pay', idec.on_pay,
 		                'on_accum', idec.on_accum,
@@ -1602,6 +1718,15 @@
 		            'exception',
 		            jsonb_build_object(
 		                'error', cp1.details_json,
+		                'redemption_coeff', jsonb_build_object(
+		                    'source_row_count', cp1.source_row_count,
+		                    'source_rows', cp1.source_rows,
+		                    'conflicting_coefficients', cp1.conflicting_coefficients,
+		                    'error', case when cp1.coeff_conflict
+		                        then 'REDEMPTION_COEFF_CONFLICT'
+		                        else null::text
+		                    end
+		                ),
 		                'share_not_found', cp.share_not_found,
 		                'share_error',
 		                case
