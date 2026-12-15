@@ -1,259 +1,6 @@
-drop table if exists temp_table_6GRpVm2l;
-
-CREATE TEMPORARY TABLE temp_table_6GRpVm2l AS
-select
-1 inner_type_id,
-'НП/НОПС' inner_type_code,
-t.id as id,
-t.number as number,
-to_char(t.date, 'dd.MM.yyyy') as date,
-'<a target="_blank" href="view?viewCode=Client_list&id='||i.id||'">'||rtrim(i.last_name || ' ' || i.first_name || ' ' || coalesce(i.middle_name, ''))||'</a>' as client,
-s.number as sharerNumber,
-'<a target="_blank" href="view?viewCode=7HPZX8vF&id='||c.id||'"target="_blank">'||c.number||'</a>' as contractNumber,
-dpt.pfr_code as decisionPaymentTypeCd,
-to_char(t.calc_date, 'dd.MM.yyyy') as calcDate,
-trim(to_char(coalesce(opdla.pension_value, opdl.pension_value), '99 999 999 999 999 990D99')) as pensionValue,
-case when t.rejected is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.rejected, 'DD.MM.YYYY') || '" class="label label-default">Отклонен</span><br>'
-else ''
-end||
-case when t.accepted is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.accepted, 'DD.MM.YYYY') || '" class="label label-primary">Подписан</span><br>'
-else ''
-end||
-case when t.canceled is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.canceled, 'DD.MM.YYYY') || '
-' || t.comment || '" class="label label-default">Аннулирован</span>'
-else ''
-end as Lifecycle,
-t.decision_type_code as decisionTypeCode,
-null
-/*case when t.decision_type_code = 'ОТКЗ' then array_to_string(rr.refusal_reason, '<br/> ')end*/ as refusalReason,
-'<a target="_blank" href="view?viewCode=1Kr54IPg&id='||pa.id||'"target="_blank">'||pa.number||'</a>' as appNumber,
-to_char(pa.appeal_date, 'dd.MM.yyyy') as appealDate,
-to_char(coalesce(pa.pension_date, t.pension_date), 'DD.MM.YYYY') as pensionDate,
-dpt.short_name as decisionPaymentType,
-a.last_name || ' ' ||substr(a.first_name,1,1) ||'.'||coalesce(substr(a.middle_name,1,1)||'.', '') as agent,
-'<a target="_blank" href="view?viewCode=VyebKYjt&id='||pc.id||'"target="_blank">'||pc.number||'</a>' as pfrCertificateNumber,
-case
-when t.parent_ops_payment_decision_id is not null then '<a target="_blank" href="view?viewCode=LB4xxv3W&id='||rd.id||'"target="_blank">'||rd.number||'</a>'
-else
-'<a target="_blank" href="view?viewCode=LB4xxv3W&id='||coalesce(st.id, rt.id )||'"target="_blank">'||coalesce(st.number, rt.number)||'</a>'
-end as relatedDecision,
-i.id as id_client,
-'<a target="_blank" href="view?viewCode=jHU2emkA&id='||t.ops_valuation_id||'"target="_blank">'||to_char(v.valuation_date, 'dd.MM.yyyy')||'</a>' as opsValuation,
-to_char(i.birth_date, 'DD.MM.YYYY') as birthDate,
-sign.last_name || ' ' ||substr(sign.first_name,1,1) ||'.'||coalesce(substr(sign.middle_name,1,1)||'.', '') as sign_fio,
-t.sign_agent_id as signAgentId,
-c.number as contractNumberText,
-rtrim(i.last_name || ' ' || i.first_name || ' ' || coalesce(i.middle_name, '')) as clientFIO,
-t.decision_payment_type_code as decisionPaymentTypeCode,
-t.comment as comment,
-sr.name as suspenseReason,
-case
-        when dec_ps.status = 'Приостановлена' then to_char(dec_ps.status_date, 'dd.MM.yyyy')
-        else ''
-    end as suspensionDate,
---to_char(ps.suspension_date, 'dd.MM.yyyy') as suspensionDate,
---to_char(pr.renewal_date, 'dd.MM.yyyy') as renewalDate,
-    case
-        when dec_ps.status = 'Восстановлена' then to_char(dec_ps.status_date, 'dd.MM.yyyy')
-        else ''
-    end as renewalDate,
-t.ops_fixing_id as fixingId,
-dt.decision_type as decisionTypeName,
-pt.short_name as appPaymentType,
-pa.ops_payment_type_code as appPaymentTypeCode,
-dt.name as decisionType,
-coalesce( dpt.group_code, pt.pfr_code) as decisionPaymentTypeGroupCode,
-pt.pfr_code as appPaymentTypePFRCode ,
-    to_char(cess.date, 'dd.MM.yyyy') cess_date,
-    null pension_end_date,
-    null duration,
-    onof.numb_of_monts as cur_pay_count
-    --EXTRACT(YEAR FROM age(current_date, pa.pension_date)) * 12 + EXTRACT(MONTH FROM age(current_date, pa.pension_date)) cur_pay_count
-    ,null remain_pay_count    
-    ,aibd.personal_account
-    ,aibd.id br_id
-    ,pt2."name" pay_meth
-
-    
-FROM back_office.ops_payment_decision t    
-    join ourpension.ops_pension_assignment_application pa on pa.id = t.ops_pension_assignment_application_id /*Заявления*/
-    join ourpension.pfr_certificate pc on pc.id = t.pfr_certificate_id /*Справка ПФР*/
-    join ourpension.sharer s on s.id = pa.sharer_id /*Счета*/
-    join ourpension.contract c on c.id = s.contract_id /*Договоры*/
-    join ourpension.individual i on i.id = c.individual_id /*ЗЛ*/
-    join ourpension.agent a on a.id = t.agent_id /*Сотрудкник*/
-    left join lateral (select onof.numb_of_monts from back_office.ops_number_of_payments onof where onof.payment_type_code = 'НП' and onof.contract_id = c.id order by onof.numb_of_monts desc limit 1) onof on TRUE
-    join ourpension.ops_payment_type pt on pt.code = pa.ops_payment_type_code
-    left join ourpension.decision_payment_type dpt on dpt.code = t.decision_payment_type_code
-    left join back_office.ops_decision_type dt on dt.code = t.decision_type_code
-    left join back_office.ops_payment_decision_suspension ps on ps.ops_payment_suspense_decision_id = t.id
-left join back_office.ops_payment_decision_renewal pr on pr.ops_payment_renewal_decision_id = t.id
-    left join back_office.ops_suspense_reason sr on sr.code = ps.ops_suspense_reason_code
-    left join back_office.ops_payment_decision rd on rd.id = t.parent_ops_payment_decision_id
-    left join back_office.ops_payment_decision_lifetime_all opdla on t.id = opdla.ops_payment_decision_id
-    left join back_office.ops_payment_decision_lifetime opdl on t.id = opdl.ops_payment_decision_id
-    left join back_office.ops_payment_decision st on st.id = ps.ops_payment_decision_id
-    left join back_office.ops_payment_decision rt on rt.id = pr.ops_payment_decision_id
-    
-    left join back_office.ops_valuation v on v.id = t.ops_valuation_id
-    left join ourpension.agent sign on sign.id = t.sign_agent_id
-    
-    left join lateral(
-        select * from back_office.decision_payment_status('ОПС', pa.id)
-    )as dec_ps on TRUE
-    
-    left join ourpension.service_application sa on pa.id = sa.record_id
-    left join back_office.ops_payment_decision cess on cess.ops_pension_assignment_application_id = pa.id and cess.decision_type_code = 'ПРЕК'
-    left join ourpension.application_individual_bank_detail aibd on aibd.sharer_id = s.id
-        and current_date between aibd.accepted and coalesce(aibd.canceled,'+infinity')
-    left join ourpension.payment_type pt2 on pt2.id = cast(aibd.payment_way as integer) and pt2.is_active
-
-WHERE pa.ops_payment_type_code in ('02','04')
-    and dpt.group_code in ('НП','КНП')
-    and t.accepted is not null
-    and s.id = :sharer_id
-order by t.date desc
-limit 1;
-insert into temp_table_6GRpVm2l
-select
-2,
-'СПВ',
-t.id as id,
-t.number as number,
-to_char(t.date, 'dd.MM.yyyy') as date,
-'<a target="_blank" href="view?viewCode=Client_list&id='||i.id||'">'||rtrim(i.last_name || ' ' || i.first_name || ' ' || coalesce(i.middle_name, ''))||'</a>' as client,
-s.number as sharerNumber,
-'<a target="_blank" href="view?viewCode=7HPZX8vF&id='||c.id||'"target="_blank">'||c.number||'</a>' as contractNumber,
-dpt.pfr_code as decisionPaymentTypeCd,
-to_char(t.calc_date, 'dd.MM.yyyy') as calcDate,
-trim(to_char(opdft2.pension_value, '99 999 999 999 999 990D99')) as pensionValue,
-case when t.rejected is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.rejected, 'DD.MM.YYYY') || '" class="label label-default">Отклонен</span><br>'
-else ''
-end||
-case when t.accepted is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.accepted, 'DD.MM.YYYY') || '" class="label label-primary">Подписан</span><br>'
-else ''
-end||
-case when t.canceled is not null
-then '<span data-toggle="tooltip" title="' || to_char(t.canceled, 'DD.MM.YYYY') || '
-' || t.comment || '" class="label label-default">Аннулирован</span>'
-else ''
-end as Lifecycle,
-t.decision_type_code as decisionTypeCode,
-null
-/*case when t.decision_type_code = 'ОТКЗ' then array_to_string(rr.refusal_reason, '<br/> ')end*/ as refusalReason,
-'<a target="_blank" href="view?viewCode=1Kr54IPg&id='||pa.id||'"target="_blank">'||pa.number||'</a>' as appNumber,
-to_char(pa.appeal_date, 'dd.MM.yyyy') as appealDate,
---to_char(coalesce(pa.pension_date, t.pension_date), 'DD.MM.YYYY') as pensionDate,
-to_char(ustn.pension_date, 'DD.MM.YYYY') as pensionDate,
-dpt.short_name as decisionPaymentType,
-a.last_name || ' ' ||substr(a.first_name,1,1) ||'.'||coalesce(substr(a.middle_name,1,1)||'.', '') as agent,
-'<a target="_blank" href="view?viewCode=VyebKYjt&id='||pc.id||'"target="_blank">'||pc.number||'</a>' as pfrCertificateNumber,
-case
-when t.parent_ops_payment_decision_id is not null then '<a target="_blank" href="view?viewCode=LB4xxv3W&id='||rd.id||'"target="_blank">'||rd.number||'</a>'
-else
-'<a target="_blank" href="view?viewCode=LB4xxv3W&id='||coalesce(st.id, rt.id )||'"target="_blank">'||coalesce(st.number, rt.number)||'</a>'
-end as relatedDecision,
-i.id as id_client,
-'<a target="_blank" href="view?viewCode=jHU2emkA&id='||t.ops_valuation_id||'"target="_blank">'||to_char(v.valuation_date, 'dd.MM.yyyy')||'</a>' as opsValuation,
-to_char(i.birth_date, 'DD.MM.YYYY') as birthDate,
-sign.last_name || ' ' ||substr(sign.first_name,1,1) ||'.'||coalesce(substr(sign.middle_name,1,1)||'.', '') as sign_fio,
-t.sign_agent_id as signAgentId,
-c.number as contractNumberText,
-rtrim(i.last_name || ' ' || i.first_name || ' ' || coalesce(i.middle_name, '')) as clientFIO,
-t.decision_payment_type_code as decisionPaymentTypeCode,
-t.comment as comment,
-sr.name as suspenseReason,
-    case
-        when dec_ps.status = 'Приостановлена' then to_char(dec_ps.status_date, 'dd.MM.yyyy')
-        else ''
-    end as suspensionDate,
---to_char(ps.suspension_date, 'dd.MM.yyyy') as suspensionDate,
---to_char(pr.renewal_date, 'dd.MM.yyyy') as renewalDate,
-    case
-        when dec_ps.status = 'Восстановлена' then to_char(dec_ps.status_date, 'dd.MM.yyyy')
-        else ''
-    end as renewalDate,
-t.ops_fixing_id as fixingId,
-dt.decision_type as decisionTypeName,
-pt.short_name as appPaymentType,
-pa.ops_payment_type_code as appPaymentTypeCode,
-dt.name as decisionType,
-coalesce( dpt.group_code, pt.pfr_code) as decisionPaymentTypeGroupCode,
-pt.pfr_code as appPaymentTypePFRCode ,
-    to_char(cess.date, 'dd.MM.yyyy') cess_date,
-    to_char(p_end_date.pension_end_date, 'dd.MM.yyyy') pension_end_date,
-    opdft.duration,
-    onof.numb_of_monts as cur_pay_count,
-    opdft.duration-onof.numb_of_monts as remain_pay_count
-    ,aibd.personal_account
-    ,aibd.id br_id
-    ,pt2."name" pay_meth
-
-FROM back_office.ops_payment_decision t    
-    join ourpension.ops_pension_assignment_application pa on pa.id = t.ops_pension_assignment_application_id /*Заявления*/
-    join ourpension.pfr_certificate pc on pc.id = t.pfr_certificate_id /*Справка ПФР*/
-    join ourpension.sharer s on s.id = pa.sharer_id /*Счета*/
-    join ourpension.contract c on c.id = s.contract_id /*Договоры*/
-    join ourpension.individual i on i.id = c.individual_id /*ЗЛ*/
-    join ourpension.agent a on a.id = t.agent_id /*Сотрудкник*/
-    left join lateral (select onof.numb_of_monts from back_office.ops_number_of_payments onof where onof.payment_type_code = 'СПВ' and onof.contract_id = c.id order by onof.numb_of_monts desc limit 1) onof on TRUE
-    join ourpension.ops_payment_type pt on pt.code = pa.ops_payment_type_code
-    left join back_office.ops_payment_decision ustn on ustn.ops_pension_assignment_application_id = pa.id
-        and ustn.decision_type_code = 'УСТН'
-    left join back_office.ops_payment_decision cess on cess.ops_pension_assignment_application_id = pa.id
-        and cess.decision_type_code = 'ПРЕК'
-    left join lateral (select opdft.pension_end_date
-                        from back_office.ops_payment_decision d
-                        join back_office.ops_payment_decision_fixed_term opdft on d.id = opdft.ops_payment_decision_id
-                        where d.decision_type_code = 'КОРР' and d.ops_pension_assignment_application_id = pa.id
-                        order by d.date DESC
-                        limit 1) p_end_date on TRUE
-    left join ourpension.decision_payment_type dpt on dpt.code = t.decision_payment_type_code
-    left join back_office.ops_decision_type dt on dt.code = t.decision_type_code
-    left join back_office.ops_payment_decision_suspension ps on ps.ops_payment_suspense_decision_id = t.id
-    left join back_office.ops_payment_decision_renewal pr on pr.ops_payment_renewal_decision_id = t.id
-    left join back_office.ops_suspense_reason sr on sr.code = ps.ops_suspense_reason_code
-    left join back_office.ops_payment_decision rd on rd.id = t.parent_ops_payment_decision_id
-    left join back_office.ops_payment_decision_fixed_term opdft on ustn.id = opdft.ops_payment_decision_id
-    left join back_office.ops_payment_decision_fixed_term opdft2 on t.id = opdft2.ops_payment_decision_id
-    left join back_office.ops_payment_decision st on st.id = ps.ops_payment_decision_id
-    left join back_office.ops_payment_decision rt on rt.id = pr.ops_payment_decision_id
-    
-    left join lateral(
-        select * from back_office.decision_payment_status('ОПС', pa.id)
-    )as dec_ps on TRUE
-
-    left join back_office.ops_valuation v on v.id = t.ops_valuation_id
-    left join ourpension.agent sign on sign.id = t.sign_agent_id
-
-    left join ourpension.service_application sa on pa.id = sa.record_id
-                                                                                                                                            
-    left join ourpension.application_individual_bank_detail aibd on aibd.sharer_id = s.id
-        and current_date between aibd.accepted and coalesce(aibd.canceled,'+infinity')
-    left join ourpension.payment_type pt2 on pt2.id = cast(aibd.payment_way as integer) and pt2.is_active
-
-WHERE pa.ops_payment_type_code = '05'
-    and t.accepted is not null
-    and s.id = :sharer_id
-order by t.date desc
-limit 1;
-
-
-
-
-
-
-
-
-
-
-
-
+-- АФ 1301. Сохранён отбор по c.code_1c = 7457982 из исходной функции.
+-- Для отчёта по всему фонду закомментируйте это условие в t_scope_1301
+-- до выполнения CREATE OR REPLACE FUNCTION.
 -- DROP FUNCTION actuary.get_af_1301(text, date, date);
 
 CREATE OR REPLACE FUNCTION actuary.get_af_1301(p_name_in_pfr text, p_start_date date, p_end_date date)
@@ -597,47 +344,143 @@ AS $function$
 
 		drop table if exists pg_temp.t_opd_base_1301;
 
+		-- Одна строка на участника и вид выплаты. УСТН, сумма и КОРР
+		-- выбираются в пределах одного заявления, а не только по sharer_id.
 		create temp table t_opd_base_1301 on commit drop as
+		with decisions as materialized (
+			select
+				pa.sharer_id,
+				pa.id as application_id,
+				case
+					when pa.ops_payment_type_code = '05' then 'PERIOD'
+					when pa.ops_payment_type_code in ('02','04') and dpt.group_code in ('НП','КНП') then 'ACCUM'
+				end as pay_kind,
+				pa.pension_date::date as app_pension_date,
+				t.id as opd_id,
+				t."date" as opd_date,
+				t.decision_type_code,
+				t.pension_date::date as pension_date,
+				coalesce(l.duration, la.duration)::integer as accum_duration,
+				case
+					when pa.ops_payment_type_code = '05' then ft.pension_value
+					else coalesce(la.pension_value, l.pension_value)
+				end::numeric as pension_value,
+				ft.pension_end_date::date as pension_end_date,
+				ft.ops_payment_decision_id is not null as has_fixed_term
+			from ourpension.ops_pension_assignment_application pa
+			join t_base_1301 b on b.sharer_id = pa.sharer_id
+			join back_office.ops_payment_decision t
+				on t.ops_pension_assignment_application_id = pa.id
+			left join ourpension.decision_payment_type dpt
+				on dpt.code = t.decision_payment_type_code
+			left join back_office.ops_payment_decision_lifetime_all la
+				on la.ops_payment_decision_id = t.id and pa.ops_payment_type_code in ('02','04')
+			left join back_office.ops_payment_decision_lifetime l
+				on l.ops_payment_decision_id = t.id and pa.ops_payment_type_code in ('02','04')
+			left join back_office.ops_payment_decision_fixed_term ft
+				on ft.ops_payment_decision_id = t.id and pa.ops_payment_type_code = '05'
+			where pa.ops_payment_type_code in ('02','04','05')
+				-- У решений о смене статуса группа выплаты может отсутствовать.
+				and (pa.ops_payment_type_code = '05' or dpt.group_code in ('НП','КНП')
+					or t.decision_type_code in ('ПРОС','ВОЗБ'))
+				-- На конец отчётного дня решение уже принято и ещё не аннулировано.
+				and t."date" < v_datetime_end
+				and t.accepted is not null and t.accepted < v_datetime_end
+				and (t.canceled is null or t.canceled >= v_datetime_end)
+				and (t.rejected is null or t.rejected >= v_datetime_end)
+				and t.decision_type_code not in ('ОТКЗ','ПРЕК')
+		),
+		last_decision as (
+			select distinct on (d.sharer_id, d.pay_kind)
+				d.sharer_id, d.pay_kind, d.application_id, d.opd_id, d.opd_date,
+				d.app_pension_date, d.pension_date
+			from decisions d
+			where d.pay_kind is not null
+			order by d.sharer_id, d.pay_kind, d.opd_date desc, d.opd_id desc
+		),
+		ustn as (
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_date, d.accum_duration, d.pension_end_date
+			from decisions d
+			where d.decision_type_code = 'УСТН'
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		last_amount as (
+			-- Решение о приостановке или возобновлении без суммы не затирает размер пенсии.
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_value
+			from decisions d
+			where d.pay_kind is not null and d.pension_value is not null
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		period_corr as (
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_end_date
+			from decisions d
+			where d.pay_kind = 'PERIOD' and d.decision_type_code = 'КОРР' and d.has_fixed_term
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		payment_events as (
+			-- По одному заявлению могут быть и приостановки, и возобновления.
+			-- Для каждого события важна дата его действия, включая весь последний день.
+			select h.application_id, ps.suspension_date::date as suspend_pay_date,
+				null::date as restart_pay_date
+			from decisions h
+			join back_office.ops_payment_decision_suspension ps
+				on ps.ops_payment_suspense_decision_id = h.opd_id
+			where h.decision_type_code = 'ПРОС' and ps.suspension_date < v_datetime_end
 
-				select
-					opaa.sharer_id,
-					opd.id as opd_id,
-					opd."date"::date as opd_date,
-					opd.decision_type_code,
-					opd.decision_payment_type_code,
+			union all
 
-					opdl.first_pension_start_date::date as lt_first_pension_start_date,
-					opdl.duration::int as lt_duration,
+			select h.application_id, null::date, pr.renewal_date::date
+			from decisions h
+			join back_office.ops_payment_decision_renewal pr
+				on pr.ops_payment_renewal_decision_id = h.opd_id
+			where h.decision_type_code = 'ВОЗБ' and pr.renewal_date < v_datetime_end
 
-					opdla.first_pension_start_date::date as lta_first_pension_start_date,
-					opdla.duration::int as lta_duration,
+			union all
 
-					opdft.first_pension_start_date::date as ft_first_pension_start_date,
-					opdft.first_pension_end_date::date as ft_first_pension_end_date,
-					opdft.first_pension_value::numeric as ft_first_pension_value,
-					opdft.duration::int as ft_duration,
-					opdft.pension_start_date::date as ft_pension_start_date,
-					opdft.pension_end_date::date as ft_pension_end_date,
-					opdft.pension_value::numeric as ft_pension_value
-				from back_office.ops_payment_decision opd
-				join ourpension.ops_pension_assignment_application opaa
-					on opaa.id = opd.ops_pension_assignment_application_id
-				join t_base_1301 b on b.sharer_id = opaa.sharer_id
-				left join back_office.ops_payment_decision_lifetime opdl
-					on opdl.ops_payment_decision_id = opd.id
-				left join back_office.ops_payment_decision_lifetime_all opdla
-					on opdla.ops_payment_decision_id = opd.id
-				left join back_office.ops_payment_decision_fixed_term opdft
-					on opdft.ops_payment_decision_id = opd.id
-				where opd."date" <= p_end_date;
+			-- Учитываем и даты из функции статусов. Если она возвращает только
+			-- текущий статус, история решений сохраняет дату второго события.
+			select d.application_id,
+				case when s.status = 'Приостановлена' then s.status_date::date end,
+				case when s.status = 'Восстановлена' then s.status_date::date end
+			from last_decision d
+			cross join lateral back_office.decision_payment_status('ОПС', d.application_id) s
+			where s.status in ('Приостановлена','Восстановлена')
+				and s.status_date < v_datetime_end
+		),
+		last_payment_dates as (
+			select e.application_id,
+				max(e.suspend_pay_date) as suspend_pay_date,
+				max(e.restart_pay_date) as restart_pay_date
+			from payment_events e
+			group by e.application_id
+		)
+		select
+			d.sharer_id, d.pay_kind, d.application_id, d.opd_id, d.opd_date,
+			u.opd_id as ustn_id, a.opd_id as amount_opd_id, k.opd_id as corr_id,
+			case when d.pay_kind = 'ACCUM'
+				then coalesce(d.app_pension_date, d.pension_date, u.pension_date)
+			end as start_date_pay_accum,
+			-- Ожидаемый период фиксируем по УСТН, как в исходной функции.
+			case when d.pay_kind = 'ACCUM' then u.accum_duration end as expected_period,
+			case when d.pay_kind = 'ACCUM' then a.pension_value end as value_pension_accum,
+			case when d.pay_kind = 'PERIOD' then u.pension_date end as start_date_pay_period,
+			case when d.pay_kind = 'PERIOD' then a.pension_value end as value_pension_period,
+			case when d.pay_kind = 'PERIOD'
+				then coalesce(k.pension_end_date, u.pension_end_date)
+			end as end_date_pay_pension_period,
+			st.suspend_pay_date,
+			st.restart_pay_date
+		from last_decision d
+		left join ustn u on u.application_id = d.application_id
+		left join last_amount a on a.application_id = d.application_id
+		left join period_corr k on k.application_id = d.application_id
+		left join last_payment_dates st on st.application_id = d.application_id;
 
-		create index on t_opd_base_1301 (sharer_id);
-		create index on t_opd_base_1301 (opd_id);
-		create index on t_opd_base_1301 (opd_date);
-		create index on t_opd_base_1301 (decision_type_code);
-		create index on t_opd_base_1301 (decision_payment_type_code);
+		create unique index on t_opd_base_1301 (sharer_id, pay_kind);
 		analyze t_opd_base_1301;
-
 
 		return query
 
@@ -874,73 +717,20 @@ AS $function$
 				from ops_fixing_last ofl
 				left join operations_after_fixing oaf on oaf.sharer_id = ofl.sharer_id
 			),
-			opd_valid as (
-				select *
-				from t_opd_base_1301
-				where decision_type_code not in ('ОТКЗ','ПРЕК')
-			),
-			opd_last_by_pay_type as (
-				select distinct on (sharer_id, decision_payment_type_code)
-					*
-				from opd_valid
-				order by sharer_id, decision_payment_type_code, opd_date desc, opd_id desc
-			),
-			start_date_pay_accum as (
+			opd_by_sharer as (
+				-- Не более одной строки на вид выплаты. Даты статусов общие для 1301.
 				select
-					sharer_id,
-					coalesce(lt_first_pension_start_date, lta_first_pension_start_date) as start_date_pay_accum,
-					coalesce(lt_duration, lta_duration) as expected_period
-				from opd_last_by_pay_type
-				where decision_payment_type_code in ('03','04')
-					and decision_type_code = 'УСТН'
-			),
-			urgent_pension as (
-				select
-					sharer_id,
-					ft_pension_start_date as start_date_pay_period,
-					ft_pension_value as value_pension_period,
-					ft_pension_end_date as end_date_pay_pension_period
-				from opd_last_by_pay_type
-				where decision_payment_type_code = '02'
-			),
-			suspend_pay_date as (
-				select
-					sharer_id,
-					max(opd_date) as suspend_pay_date
-				from t_opd_base_1301
-				where decision_type_code = 'ПРОС'
-				group by sharer_id
-			),
-			restart_pay_date as (
-				select
-					sharer_id,
-					max(opd_date) as restart_pay_date
-				from t_opd_base_1301
-				where decision_type_code = 'ВОЗБ'
-				group by sharer_id
-			),
-			value_pension_accum_raw as (
-				select
-					tc.sharer_id,
-					tc.period_date::date,
-					sum(tc.value) as value_pension_accum
-				from tx_credit tc
-				where tc.period_date < p_end_date
-					and exists (
-						select ov.sharer_id
-						from opd_valid ov
-						where ov.sharer_id = tc.sharer_id
-							and ov.decision_payment_type_code in ('03','04')
-					)
-				group by tc.sharer_id, tc.period_date::date
-			),
-			value_pension_accum as (
-				select distinct on (sharer_id)
-					vpar.sharer_id,
-					vpar.period_date,
-					vpar.value_pension_accum
-				from value_pension_accum_raw vpar
-				order by vpar.sharer_id, vpar.period_date desc
+					d.sharer_id,
+					max(d.start_date_pay_accum) as start_date_pay_accum,
+					max(d.expected_period) as expected_period,
+					max(d.value_pension_accum) as value_pension_accum,
+					max(d.start_date_pay_period) as start_date_pay_period,
+					max(d.value_pension_period) as value_pension_period,
+					max(d.end_date_pay_pension_period) as end_date_pay_pension_period,
+					max(d.suspend_pay_date) as suspend_pay_date,
+					max(d.restart_pay_date) as restart_pay_date
+				from t_opd_base_1301 d
+				group by d.sharer_id
 			)
 			select
 				b.code::integer,
@@ -966,17 +756,17 @@ AS $function$
 				pf.value_income_fixation::numeric,
 				pf.horizon_invest_date::date,
 				pf.number_year5::int,
-				sdpa.start_date_pay_accum::date,
-				sdpa.expected_period::int,
-				vpa.value_pension_accum::numeric,
+				opd.start_date_pay_accum::date,
+				opd.expected_period::int,
+				opd.value_pension_accum::numeric,
 				ba.balance_value_accum::numeric,
-				up.start_date_pay_period::date,
-				up.value_pension_period::numeric,
-				up.end_date_pay_pension_period::date,
+				opd.start_date_pay_period::date,
+				opd.value_pension_period::numeric,
+				opd.end_date_pay_pension_period::date,
 				ba.balance_value_period::numeric,
 				coalesce(trc.VALUE_RETURN, 0) + coalesce(trd.VALUE_RETURN, 0)::numeric as VALUE_RETURN,
-				spd.suspend_pay_date::date,
-				rpd.restart_pay_date::date, 
+				opd.suspend_pay_date::date,
+				opd.restart_pay_date::date, 
 				b.age,
 				case 
 			       	when b.age > 100 
@@ -1001,11 +791,7 @@ AS $function$
 			left join tx_enrollment te on te.sharer_id = b.sharer_id
 			left join value_inpayment_first vif on vif.sharer_id = b.sharer_id
 			left join ps_fixing pf on pf.sharer_id = b.sharer_id
-			left join start_date_pay_accum sdpa on sdpa.sharer_id = b.sharer_id
-			left join value_pension_accum vpa on vpa.sharer_id = b.sharer_id
-			left join urgent_pension up on up.sharer_id = b.sharer_id
-			left join suspend_pay_date spd on spd.sharer_id = b.sharer_id
-			left join restart_pay_date rpd on rpd.sharer_id = b.sharer_id
+			left join opd_by_sharer opd on opd.sharer_id = b.sharer_id
 			left join tx_returns_credit trc on trc.sharer_id = b.sharer_id
 			left join tx_returns_debit trd on trd.sharer_id = b.sharer_id
 			left join tx_has_one_pay thop on thop.sharer_id = b.sharer_id
