@@ -1,60 +1,805 @@
--- DROP FUNCTION back_office.decision_payment_status(text, int4, date);
+-- АФ 1301. Сохранён отбор по c.code_1c = 7457982 из исходной функции.
+-- Для отчёта по всему фонду закомментируйте это условие в t_scope_1301
+-- до выполнения CREATE OR REPLACE FUNCTION.
+-- DROP FUNCTION actuary.get_af_1301(text, date, date);
 
-CREATE OR REPLACE FUNCTION back_office.decision_payment_status(servicetype text, application_id integer, datestatus date DEFAULT CURRENT_DATE)
-RETURNS TABLE(status text, status_date date, payment_status_reason integer, payment_status_reason_text text)
-LANGUAGE plpgsql
+CREATE OR REPLACE FUNCTION actuary.get_af_1301(p_name_in_pfr text, p_start_date date, p_end_date date)
+ RETURNS TABLE(code integer, selfnumber_contract text, code_contract integer, status_contract text, status_person text, sex text, birth_date date, fund_owner text, sign_date date, go_effect_date date, close_date date, segment text, balance_value_start numeric, inpayment_value numeric, inpayment_value_sf numeric, inpayment_value_mk numeric, balance_end numeric, balance_end_sf numeric, balance_end_mk numeric, gss_value numeric, value_income_fixation numeric, horizon_invest_date date, number_year5 integer, start_date_pay_accum date, expected_period integer, value_pension_accum numeric, balance_value_accum numeric, start_date_pay_period date, value_pension_period numeric, end_date_pay_pension_period date, balance_value_period numeric, value_return numeric, suspend_pay_date date, restart_pay_date date, age integer, type_group text, valueinpaymentfirst numeric, valueinpaymentfirst_sf numeric, valueinpaymentfirst_mk numeric, dateinpaymentfirst date, fund_source text)
+ LANGUAGE plpgsql
 AS $function$
-declare
-    retval integer;
-begin
+	declare
+		v_datetime_end timestamp;
+	begin
 
-    retval := 0;
+		if p_start_date is null or p_end_date is null then 
+			raise exception 'Inputs dates is NULL';
+		end if;
 
-    if application_id is not null then
-        -- RAISE NOTICE 'Зашли в ';
-        retval := application_id;
-    end if;
-    
-    if serviceType = 'ОПС' then
-        RETURN QUERY
-            select
-                case
-                    when opd.decision_type_code = 'УСТН' then 'Установлена'
-                    WHEN opd.decision_type_code = 'ПРЕК' THEN 'Прекращена'
-                    WHEN opd.decision_type_code = 'ПРОС' THEN 'Приостановлена'
-                    WHEN opd.decision_type_code = 'ВОЗБ' THEN 'Возобновлена'
-                    WHEN opd.decision_type_code = 'ВОСТ' THEN 'Восстановлена'
-                end AS payment_status,
-                opd."date" as status_date,
-                coalesce(opds.ops_suspense_reason , opdr.ops_suspense_reason) as payment_status_reason,
-                CAST(coalesce(sr.name, '') as text) as payment_status_reason_text
-            from back_office.ops_payment_decision opd
-            left join back_office.ops_payment_decision_suspension opds on opds.ops_payment_suspense_decision_id = opd.id
-            left join back_office.ops_payment_decision_renewal opdr on opdr.ops_payment_renewal_decision_id = opd.id
-            left join back_office.suspense_reason sr on sr.id = opds.ops_suspense_reason or sr.id = opdr.ops_suspense_reason
-            where opd.ops_pension_assignment_application_id = application_id and opd.rejected is null and opd.canceled is null
-                and opd.decision_type_code in ('УСТН', 'ПРЕК', 'ВОСТ', 'ПРОС', 'ВОЗБ')
-            order by opd."date" DESC
-            limit 1;
-    
-    elsif serviceType = 'НПО' then
-        RETURN QUERY        
-            select
-                cast(coalesce(ps."name", 'Установлена') as text) as status,
-                cast(coalesce(psh.status_date, d.calculation_date) as date) as status_date,
-                1,
-                ''
-            from (
-                select pc.id, pc.calculation_date
-                from back_office.pension_calculation pc
-                join ourpension.npo_pension_assignment_application npap on npap.id = pc.npo_pension_assignment_application_id
-                join ourpension.npo_pension_assignment_application_params onpaap on onpaap.npo_pension_assignment_application_id = npap.id and onpaap.sharer_id = pc.sharer_id
-                where pc.npo_pension_assignment_application_id = retval and pc.accepted is not null
-                and pc.rejected is null and pc.canceled is null and pc.npo_decision_type_id = 6 ) d
-            left join ourpension.payment_statuses_history psh on d.id = psh.decision_id and psh.status_date <= datestatus and (psh.status_end_date is null or psh.status_end_date > datestatus )
-            left join ourpension.payment_status ps on ps.id = psh.status_id;
-    end if;
-    
-end;
+	v_datetime_end = p_end_date::timestamp + interval '1 day';
+
+        drop table if exists pg_temp.t_scope_1301;
+        create temp table t_scope_1301 on commit drop as
+        select s.id as sharer_id, c.id as contract_id
+        from ourpension.sharer s
+        join ourpension.contract c on c.id = s.contract_id
+        left join ourpension.fund f on f.id = c.fund_id
+        where c.service_type = 'OPS'
+          and (p_name_in_pfr is null or f.name_in_pfr = p_name_in_pfr)
+          and c.code_1c = 7457982
+         ;
+        create unique index on t_scope_1301(sharer_id);
+        analyze t_scope_1301;
+
+		drop table if exists pg_temp.t_account_base_1301;
+
+		create temp table t_account_base_1301 on commit drop as
+
+				select
+					a.id as account_id,
+					a.owner_sharer_id as sharer_id,
+					at2.id as account_type_id,
+					at2.mnemonics as account_mnemonics,
+					atg.mnemonics as group_mnemonics,
+					case
+						when atg.mnemonics in ('Н','Р ПП')
+						then 1 else 0
+					end as is_ops_balance_bucket,
+					case
+						when at2.mnemonics in (
+							'ДПС Л ФР','ДПС Л КП','ДПС Л ИД','ДПС Л ГВЗ','ДПС Л ГВ','ДПС Л',
+							'ДПС Г ФР','ДПС Г КП','ДПС Г ИД','ДПС Г ГВЗ','ДПС Г ГВ','ДПС Г',
+							'ДПС Р ФР','ДПС Р КП','ДПС Р ИД','ДПС Р ГВЗ','ДПС Р ГВ','ДПС Р',
+							'Р ПП ДПС Л','Р ПП ДПС Л ИД','Р ПП ДПС Р',
+							'Р ПП ДПС Р ИД','Р ПП ДПС Г ','Р ПП ДПС Г ИД'
+						)
+						then 1 else 0
+					end as is_sf,
+					case
+						when at2.mnemonics in (
+							'ДПС МК ФР','ДПС МК КП','ДПС МК ИД',
+							'ДПС МК ГВЗ','ДПС МК ГВ','ДПС МК', 'Р ПП ДПС МК', 'Р ПП ДПС МК ИД'
+						)
+						then 1 else 0
+					end as is_mk,
+					case when atg.mnemonics = 'Р(П)' then 1 else 0 end as is_accum_balance,
+					case when atg.mnemonics = 'Р(С)' then 1 else 0 end as is_period_balance
+				from back_office.account a
+				join t_scope_1301 b on b.sharer_id = a.owner_sharer_id
+				left join back_office.account_type at2 on at2.id = a.account_type_id
+				left join back_office.account_type_group atg on atg.id = at2.account_type_group_id;
+
+		create unique index on t_account_base_1301 (account_id);
+		create index on t_account_base_1301 (sharer_id);
+		create index on t_account_base_1301 (account_id, sharer_id);
+		analyze t_account_base_1301;
+
+		drop table if exists pg_temp.t_balance_base_1301;
+
+		create temp table t_balance_base_1301 on commit drop as
+
+				select
+					ab.sharer_id,
+					b.account_id,
+					b.start_date,
+					b.end_date,
+					coalesce(b.total_credit - b.total_debit, 0) as amount,
+					ab.account_mnemonics,
+					ab.group_mnemonics,
+					ab.is_ops_balance_bucket,
+					ab.is_sf,
+					ab.is_mk,
+					ab.is_accum_balance,
+					ab.is_period_balance
+				from back_office.balance b
+				join t_account_base_1301 ab on ab.account_id = b.account_id
+				where b.start_date < v_datetime_end;
+
+		create index on t_balance_base_1301 (sharer_id);
+		create index on t_balance_base_1301 (account_id);
+		create index on t_balance_base_1301 (start_date);
+		create index on t_balance_base_1301 (end_date);
+		create index on t_balance_base_1301 (sharer_id, start_date);
+		analyze t_balance_base_1301;	
+
+		drop table if exists pg_temp.t_tx_base_1301;
+
+		create temp table t_tx_base_1301 on commit drop as
+
+				select
+					o.id as operation_id,
+					o.operation_type_id,
+					o.operation_date,
+					t.effective_date,
+					o.period_date,
+					t.credit_account_id,
+					t.debit_account_id,
+					t.value,
+					o.operation_document_id,
+					ab_cr.sharer_id as credit_sharer_id,
+					ab_db.sharer_id as debit_sharer_id,
+					ab_cr.account_mnemonics as credit_mnemonics,
+					ab_db.account_mnemonics as debit_mnemonics,
+					coalesce(ab_cr.is_sf, 0) as credit_is_sf,
+					coalesce(ab_cr.is_mk, 0) as credit_is_mk,
+					coalesce(ab_db.is_sf, 0) as debit_is_sf,
+					coalesce(ab_db.is_mk, 0) as debit_is_mk
+				from "temp".ops_transaction_copy t
+                left join "temp".ops_operation_copy o on o.id = t.operation_id
+				left join t_account_base_1301 ab_cr on ab_cr.account_id = t.credit_account_id
+				left join t_account_base_1301 ab_db on ab_db.account_id = t.debit_account_id
+				where (
+						ab_cr.account_id is not null
+					or ab_db.account_id is not null
+					)
+					and t.effective_date < v_datetime_end
+					and not exists (
+						--Исключаем технические операции
+						select 1
+						from back_office.operation_type ot 
+						where ot.id = o.operation_type_id
+							and ot.code in (
+								'TRANSFER_TO_ASSIGNEE_RESERVE',
+								'TRANSFER_TO_RESERVE',
+								'CHARGE_FROM_RESERVE',
+								'RESTORATION_RETURN_TO_RESERVE'
+							)
+					);
+
+		create index on t_tx_base_1301 (credit_sharer_id);
+		create index on t_tx_base_1301 (debit_sharer_id);
+		create index on t_tx_base_1301 (operation_type_id);
+		create index on t_tx_base_1301 (operation_date);
+		create index on t_tx_base_1301 (effective_date);
+		create index on t_tx_base_1301 (period_date);
+		analyze t_tx_base_1301;
+
+        drop table if exists pg_temp.t_selection_balance_1301;
+        create temp table t_selection_balance_1301 on commit drop as
+        select bb.sharer_id,
+               sum(bb.amount) filter (
+                   where p_start_date between bb.start_date and bb.end_date
+               ) as balance_start_raw,
+               sum(bb.amount) filter (
+                   where p_end_date between bb.start_date and bb.end_date
+               ) as balance_end_raw
+        from t_balance_base_1301 bb
+        group by bb.sharer_id;
+        create unique index on t_selection_balance_1301(sharer_id);
+        analyze t_selection_balance_1301;
+
+        drop table if exists pg_temp.t_tx_nonzero_1301;
+        create temp table t_tx_nonzero_1301 on commit drop as
+        select distinct daily.sharer_id
+        from (
+            select owner.sharer_id, tx.effective_date::date as value_date
+            from t_tx_base_1301 tx
+            cross join lateral (
+                select distinct sides.sharer_id
+                from (values (tx.credit_sharer_id), (tx.debit_sharer_id)) sides(sharer_id)
+                where sides.sharer_id is not null
+            ) owner
+            where tx.effective_date >= p_start_date
+              and tx.effective_date < v_datetime_end
+            group by owner.sharer_id, tx.effective_date::date
+            having sum(tx.value) <> 0
+        ) daily;
+        create unique index on t_tx_nonzero_1301(sharer_id);
+        analyze t_tx_nonzero_1301;
+
+		drop table if exists pg_temp.t_base_1301;
+
+		create temp table t_base_1301 on commit drop as
+
+				select
+					c.id as contract_id,
+					s.id as sharer_id,
+					i.id as individual_id,
+					i.code_1c as code,
+					c.code_1c as code_contract,
+					cbr.status_contract,
+					c."number" as contract_number,
+					cs.status_date as sign_date,
+					eff.status_date as go_effective_date,
+					case 
+						when cd.code = 'DA0' then cd.status_date
+					end as close_date,
+					case
+						when sc.code = 'DA0' then sc.status_date
+					end as sharer_close_date,
+					case 
+						when lower(i.sex) = 'f' then 'ж'
+						when lower(i.sex) = 'm' then 'м' 
+					end as sex,
+					i.birth_date,
+					fos.name_in_pfr as fund_source,
+					fo.name_in_pfr as FUND_OWNER,
+					case
+						when ssh_tg.code = 'BA0' then 'НП'
+						when ssh_tg.code = 'CA0' then 'ПВ'
+						else 'ПР'
+					end as status_sharer,
+					extract(year from age(p_end_date, i.birth_date))::integer as "age",
+					case 
+          				when ssh_tg.code in ('BAO', 'CA0')
+               				and status_person_operation.has_transferInFund
+          				then 'пришедший'::text
+          				when ssh_tg.code in ('BAO', 'CA0')
+          				then 'текущий'::text
+          				when ssh_tg.code in ('DA0', 'EA0')
+          				then 'ушедший'::text
+          				else 'текущий'::text
+     				end as status_person
+				from ourpension.contract c
+				join ourpension.sharer s on s.contract_id = c.id
+                join t_scope_1301 scope on scope.sharer_id = s.id
+				left join ourpension.individual i on i.id = s.individual_id
+				left join ourpension.fund fos on fos.id = c.fund_id
+				left join ourpension.fund fo on fo.id = c.sign_fund_id
+				left join ourpension.fund f on f.id = c.fund_id
+				left join lateral (
+					select
+						bool_or(t.debit_sharer_id is not null
+							and ot.code in (
+								'TRANSFER_TO_FUND_RESERVE_EARLY',
+								'TRANSFER_TO_FUND_RESERVE',
+								'TRANSFER_TO_FUND_RESERVE_OTHER'
+							)
+						) as has_rops_out,
+						bool_or(t.credit_sharer_id is not null
+							and t.effective_date between p_start_date and p_end_date
+							and ot.code in (
+								'PENSION_SAVINGS_ENROLLMENT',
+								'PENSION_SAVINGS_ENROLLMENT_NPF'
+							)
+							and exists (
+								select 1
+   								from back_office.operation_document od
+        						join ourpension.ourpension.enums e 
+        							on e.id = od.distribution_reason_enums_id
+         							and e.enum_value_abbr = 'ПереходВФонд1ыйТранш'
+         						where od.id = t.operation_document_id
+							)
+						) as has_transferInFund
+					from t_tx_base_1301 t
+					join back_office.operation_type ot on ot.id = t.operation_type_id
+					where ot.code in (
+							'TRANSFER_TO_FUND_RESERVE_EARLY',
+							'TRANSFER_TO_FUND_RESERVE',
+							'TRANSFER_TO_FUND_RESERVE_OTHER',
+							---
+							'PENSION_SAVINGS_ENROLLMENT',
+							'PENSION_SAVINGS_ENROLLMENT_NPF'
+						)
+						and s.id in (t.credit_sharer_id, t.debit_sharer_id)
+				) status_person_operation on true
+				left join lateral (
+					select distinct on (cshc.contract_id)
+						cshc.contract_id,
+						csc.name_2 as status_contract
+					from ourpension.contract_statuses_history_cbr cshc
+					join ourpension.contract_statuses_cbr csc on csc.code_2 = cshc.status_code_npf360
+					where cshc.contract_id = c.id
+						and cshc.status_date < v_datetime_end
+					order by cshc.contract_id, cshc.status_date desc
+				) cbr on true
+				left join lateral (
+					select distinct on (csh.contract_id)
+						csh.status_date,
+						csh.code
+					from ourpension.contract_statuses_history csh
+					where csh.contract_id = c.id
+						and csh.status_date < v_datetime_end
+					order by csh.contract_id, csh.status_date desc
+				) cd on true
+				left join lateral(
+					select distinct on (ssh.sharer_id)
+						ssh.sharer_id,
+						ssh.code
+					from ourpension.sharer_statuses_history ssh
+					where ssh.sharer_id = s.id
+						and ssh.status_date < v_datetime_end
+					order by ssh.sharer_id, ssh.status_date desc
+                ) ssh_tg on ssh_tg.sharer_id = s.id
+				left join lateral (
+					select distinct on (csh.contract_id)
+						csh.status_date
+					from ourpension.contract_statuses_history csh
+					where csh.contract_id = c.id
+						and csh.status_date < v_datetime_end
+						and csh.code = 'BA0'
+					order by csh.contract_id, csh.status_date asc
+				) cs on true
+				left join lateral (
+					select distinct on (ssh.sharer_id)
+						ssh.status_date
+					from ourpension.sharer_statuses_history ssh
+					where ssh.sharer_id = s.id
+						and ssh.status_date < v_datetime_end
+						and ssh.code in ('CA0', 'BA0')
+					order by ssh.sharer_id, ssh.status_date asc, ssh.id asc
+				) eff on true
+				left join lateral (
+					select distinct on (ssh.sharer_id)
+						ssh.status_date,
+						ssh.code
+					from ourpension.sharer_statuses_history ssh
+					where ssh.sharer_id = s.id
+						and ssh.status_date::date <= p_end_date
+						and (ssh.status_end_date::date is null or ssh.status_end_date::date >= p_end_date)
+					order by ssh.sharer_id, ssh.status_date desc
+				) sc on true
+                left join t_selection_balance_1301 sb on sb.sharer_id = s.id
+                left join t_tx_nonzero_1301 nz on nz.sharer_id = s.id
+                where (
+                    sc.code in ('BA0','CA0')
+                    or coalesce(sb.balance_start_raw, 0) <> 0
+                    or coalesce(sb.balance_end_raw, 0) <> 0
+                    or nz.sharer_id is not null
+                );
+
+		create index on t_base_1301(sharer_id);
+		create index on t_base_1301(contract_id);
+		create index on t_base_1301(contract_number);
+		analyze t_base_1301;
+
+		drop table if exists pg_temp.t_opd_base_1301;
+
+		-- Одна строка на участника и вид выплаты. УСТН, сумма и КОРР
+		-- выбираются в пределах одного заявления, а не только по sharer_id.
+		create temp table t_opd_base_1301 on commit drop as
+		with decisions as materialized (
+			select
+				pa.sharer_id,
+				pa.id as application_id,
+				case
+					when pa.ops_payment_type_code = '05' then 'PERIOD'
+					when pa.ops_payment_type_code in ('02','04') and dpt.group_code in ('НП','КНП') then 'ACCUM'
+				end as pay_kind,
+				pa.pension_date::date as app_pension_date,
+				t.id as opd_id,
+				t."date" as opd_date,
+				t.decision_type_code,
+				t.pension_date::date as pension_date,
+				coalesce(l.duration, la.duration)::integer as accum_duration,
+				case
+					when pa.ops_payment_type_code = '05' then ft.pension_value
+					else coalesce(la.pension_value, l.pension_value)
+				end::numeric as pension_value,
+				ft.pension_end_date::date as pension_end_date,
+				ft.ops_payment_decision_id is not null as has_fixed_term
+			from ourpension.ops_pension_assignment_application pa
+			join t_base_1301 b on b.sharer_id = pa.sharer_id
+			join back_office.ops_payment_decision t
+				on t.ops_pension_assignment_application_id = pa.id
+			left join ourpension.decision_payment_type dpt
+				on dpt.code = t.decision_payment_type_code
+			left join back_office.ops_payment_decision_lifetime_all la
+				on la.ops_payment_decision_id = t.id and pa.ops_payment_type_code in ('02','04')
+			left join back_office.ops_payment_decision_lifetime l
+				on l.ops_payment_decision_id = t.id and pa.ops_payment_type_code in ('02','04')
+			left join back_office.ops_payment_decision_fixed_term ft
+				on ft.ops_payment_decision_id = t.id and pa.ops_payment_type_code = '05'
+			where pa.ops_payment_type_code in ('02','04','05')
+				-- У решений о смене статуса группа выплаты может отсутствовать.
+				and (pa.ops_payment_type_code = '05' or dpt.group_code in ('НП','КНП')
+					or t.decision_type_code in ('ПРОС','ВОЗБ'))
+				-- На конец отчётного дня решение уже принято и ещё не аннулировано.
+				and t."date" < v_datetime_end
+				and t.accepted is not null and t.accepted < v_datetime_end
+				and (t.canceled is null or t.canceled >= v_datetime_end)
+				and (t.rejected is null or t.rejected >= v_datetime_end)
+				and t.decision_type_code not in ('ОТКЗ','ПРЕК')
+		),
+		last_decision as (
+			select distinct on (d.sharer_id, d.pay_kind)
+				d.sharer_id, d.pay_kind, d.application_id, d.opd_id, d.opd_date,
+				d.app_pension_date, d.pension_date
+			from decisions d
+			where d.pay_kind is not null
+			order by d.sharer_id, d.pay_kind, d.opd_date desc, d.opd_id desc
+		),
+		ustn as (
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_date, d.accum_duration, d.pension_end_date
+			from decisions d
+			where d.decision_type_code = 'УСТН'
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		last_amount as (
+			-- Решение о приостановке или возобновлении без суммы не затирает размер пенсии.
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_value
+			from decisions d
+			where d.pay_kind is not null and d.pension_value is not null
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		period_corr as (
+			select distinct on (d.application_id)
+				d.application_id, d.opd_id, d.pension_end_date
+			from decisions d
+			where d.pay_kind = 'PERIOD' and d.decision_type_code = 'КОРР' and d.has_fixed_term
+			order by d.application_id, d.opd_date desc, d.opd_id desc
+		),
+		payment_events as (
+			-- По одному заявлению могут быть и приостановки, и возобновления.
+			-- Для каждого события важна дата его действия, включая весь последний день.
+			select h.application_id, ps.suspension_date::date as suspend_pay_date,
+				null::date as restart_pay_date
+			from decisions h
+			join back_office.ops_payment_decision_suspension ps
+				on ps.ops_payment_suspense_decision_id = h.opd_id
+			where h.decision_type_code = 'ПРОС' and ps.suspension_date < v_datetime_end
+
+			union all
+
+			select h.application_id, null::date, pr.renewal_date::date
+			from decisions h
+			join back_office.ops_payment_decision_renewal pr
+				on pr.ops_payment_renewal_decision_id = h.opd_id
+			where h.decision_type_code = 'ВОЗБ' and pr.renewal_date < v_datetime_end
+
+			union all
+
+			-- Учитываем и даты из функции статусов. Если она возвращает только
+			-- текущий статус, история решений сохраняет дату второго события.
+			select d.application_id,
+				case when s.status = 'Приостановлена' then s.status_date::date end,
+				case when s.status = 'Восстановлена' then s.status_date::date end
+			from last_decision d
+			cross join lateral back_office.decision_payment_status('ОПС', d.application_id) s
+			where s.status in ('Приостановлена','Восстановлена')
+				and s.status_date < v_datetime_end
+		),
+		last_payment_dates as (
+			select e.application_id,
+				max(e.suspend_pay_date) as suspend_pay_date,
+				max(e.restart_pay_date) as restart_pay_date
+			from payment_events e
+			group by e.application_id
+		)
+		select
+			d.sharer_id, d.pay_kind, d.application_id, d.opd_id, d.opd_date,
+			u.opd_id as ustn_id, a.opd_id as amount_opd_id, k.opd_id as corr_id,
+			case when d.pay_kind = 'ACCUM'
+				then coalesce(d.app_pension_date, d.pension_date, u.pension_date)
+			end as start_date_pay_accum,
+			-- Ожидаемый период фиксируем по УСТН, как в исходной функции.
+			case when d.pay_kind = 'ACCUM' then u.accum_duration end as expected_period,
+			case when d.pay_kind = 'ACCUM' then a.pension_value end as value_pension_accum,
+			case when d.pay_kind = 'PERIOD' then u.pension_date end as start_date_pay_period,
+			case when d.pay_kind = 'PERIOD' then a.pension_value end as value_pension_period,
+			case when d.pay_kind = 'PERIOD'
+				then coalesce(k.pension_end_date, u.pension_end_date)
+			end as end_date_pay_pension_period,
+			st.suspend_pay_date,
+			st.restart_pay_date
+		from last_decision d
+		left join ustn u on u.application_id = d.application_id
+		left join last_amount a on a.application_id = d.application_id
+		left join period_corr k on k.application_id = d.application_id
+		left join last_payment_dates st on st.application_id = d.application_id;
+
+		create unique index on t_opd_base_1301 (sharer_id, pay_kind);
+		analyze t_opd_base_1301;
+
+		return query
+
+			with balance_points as (
+				select
+					bb.*,
+					case when p_start_date between bb.start_date and bb.end_date then 1 else 0 end as is_on_start,
+					case when p_end_date between bb.start_date and bb.end_date then 1 else 0 end as is_on_end
+				from t_balance_base_1301 bb
+			),
+			balance_agg as (
+				select
+					bp.sharer_id,
+					sum(bp.amount) filter(
+						where bp.is_on_start = 1
+							and bp.is_ops_balance_bucket = 1
+					) as balance_value_start,
+					sum(bp.amount) filter(
+						where bp.is_on_end = 1
+							and bp.is_ops_balance_bucket = 1
+					) as balance_end,
+					sum(bp.amount) filter(
+						where bp.is_on_end = 1
+							and bp.is_sf = 1
+					) as balance_end_sf,
+					sum(bp.amount) filter(
+						where bp.is_on_end = 1
+							and bp.is_mk = 1
+					) as balance_end_mk,
+					sum(bp.amount) filter(
+						where bp.is_on_end = 1
+							and bp.is_accum_balance = 1
+					) as balance_value_accum,
+					sum(bp.amount) filter(
+						where bp.is_on_end = 1
+							and bp.is_period_balance = 1
+					) as balance_value_period
+				from balance_points bp
+				group by bp.sharer_id
+			),
+			tx_credit as (
+				select
+					tb.operation_id,
+					tb.operation_type_id,
+					tb.operation_date,
+					tb.period_date,
+					tb.effective_date,
+					tb.credit_mnemonics,
+					ot.code as operation_type_code,
+					tb.operation_document_id,
+					case
+						when ot.type_movement = 582 then 'plus'
+						when ot.type_movement = 583 then 'minus'
+					end as sign_value,
+					tb.value,
+					tb.credit_sharer_id as sharer_id,
+					tb.credit_is_sf as is_sf,
+					tb.credit_is_mk as is_mk
+				from t_tx_base_1301 tb
+				join back_office.operation_type ot on ot.id = tb.operation_type_id
+				where credit_sharer_id is not null
+			),
+			tx_debit as (
+				select
+					tb.operation_id,
+					tb.operation_type_id,
+					tb.operation_date,
+					tb.effective_date,
+					tb.debit_mnemonics,
+					ot.code as operation_type_code,
+					case
+						when ot.type_movement = 582 then 'plus'
+						when ot.type_movement = 583 then 'minus'
+					end as sign_value,
+					tb.value,
+					tb.debit_sharer_id as sharer_id
+				from t_tx_base_1301 tb
+				join back_office.operation_type ot on ot.id = tb.operation_type_id
+				where debit_sharer_id is not null
+			),
+			value_inpayment_first as (
+				select
+					t.sharer_id,
+					sum(t.value) as valueinpaymentfirst,
+					sum(t.value) filter(
+						where t.is_sf = 1
+					) as valueinpaymentfirst_sf,
+					sum(t.value) filter(
+						where t.is_mk = 1
+					) as valueinpaymentfirst_mk,
+					min(t.effective_date)::date as dateinpaymentfirst
+				from tx_credit t
+				where exists (
+					select 1
+					from back_office.operation_document od
+					join ourpension.ourpension.enums e 
+						on e.id = od.distribution_reason_enums_id
+					where e.enum_value_abbr = 'ПереходВФонд1ыйТранш'
+						and od.id = t.operation_document_id
+				)
+				group by t.sharer_id
+			),
+			tx_has_one_pay as (
+				select
+					t.sharer_id
+				from tx_debit t
+				where t.operation_type_code in (
+						'PAYMENT_EV',
+						'ADDITIONAL_PAYMENT_EV',
+						'SECOND_PAYMENT_ADDITIONAL_PAYMENT_EV',
+						'SECOND_PAYMENT_EV'
+					)
+					and t.effective_date <= p_end_date
+				group by t.sharer_id
+			),
+			tx_returns_credit as (
+				select
+					t.sharer_id,
+					sum(t.value) as value_return
+				from tx_credit t
+				where t.operation_type_code in (
+						'RETURN_PAYMENT_EV',
+						'RETURN_PAYMENT_ADDITIONAL_EV',
+						'RETURN_PAYMENT_PP',
+						'RETURN_ADDITIONAL_PAYMENT_PP',
+						'RETURN_PAYMENT_NP',
+						'RETURN_PAYMENT_SPV',
+						'RETURN_TRANSFER'
+					)
+					and t.effective_date <= p_end_date
+				group by t.sharer_id
+			),
+			tx_returns_debit as (
+				select
+					t.sharer_id,
+					sum(-t.value) as value_return
+				from tx_debit t
+				where t.operation_type_code in (
+						'SECOND_PAYMENT_EV',
+						'SECOND_PAYMENT_NP',
+						'SECOND_PAYMENT_ADDITIONAL_PAYMENT_EV',
+						'SECOND_PAYMENT_PP',
+						'SECOND_PAYMENT_ADDITIONAL_PAYMENT_PP',
+						'SECOND_PAYMENT_SPV'
+					)
+					and t.effective_date <= p_end_date
+				group by t.sharer_id
+			),
+			tx_enrollment as (
+				select
+					tc.sharer_id,
+					sum(tc.value) filter(
+						where tc.operation_type_code in ('PENSION_SAVINGS_ENROLLMENT', 'GUARANTEE_ENROLLMENT')
+							and tc.effective_date >= p_start_date and tc.effective_date < v_datetime_end
+					) as inpayment_value,
+					sum(tc.value) filter(
+						where tc.operation_type_code in ('PENSION_SAVINGS_ENROLLMENT', 'GUARANTEE_ENROLLMENT')
+							and tc.effective_date >= p_start_date and tc.effective_date < v_datetime_end
+							and is_sf = 1
+					) as inpayment_value_sf,
+					sum(tc.value) filter(
+						where tc.operation_type_code in ('PENSION_SAVINGS_ENROLLMENT', 'GUARANTEE_ENROLLMENT')
+							and tc.effective_date >= p_start_date and tc.effective_date < v_datetime_end
+							and is_mk = 1
+					) as inpayment_value_mk
+				from tx_credit tc
+				group by tc.sharer_id
+			),
+			ops_fixing_last as (
+				-- Для расчёта нужна только дата последней фиксации участников отчёта.
+				select
+					ofd.sharer_id,
+					max(of2.fixing_date) as fixing_date
+				from back_office.ops_fixing_details ofd
+				join back_office.ops_fixing of2 on of2.id = ofd.ops_fixing_id
+				where of2.fixing_date <= p_end_date
+					and exists (
+						select 1
+						from t_base_1301 b
+						where b.sharer_id = ofd.sharer_id
+					)
+				group by ofd.sharer_id
+			),
+			tc_fixing_prepare as (
+				-- Сохраняем обе стороны проводки, в том числе при совпадении участников.
+				select c.sharer_id, c.effective_date, c.value, c.operation_type_code, c.sign_value
+				from tx_credit c
+				union all
+				select d.sharer_id, d.effective_date, d.value, d.operation_type_code, d.sign_value
+				from tx_debit d
+			),
+			ops_fixing_sum as (
+				select
+					t.sharer_id,
+					sum(case
+						when t.sign_value = 'plus' then t.value
+						when t.sign_value = 'minus' then -t.value
+					end) as total_value
+				from tc_fixing_prepare t
+				join ops_fixing_last ofl
+					on ofl.sharer_id = t.sharer_id
+					and t.effective_date > ofl.fixing_date
+				where t.operation_type_code in (
+						'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
+						'PENSION_INVESTMENT_REVENUE_ENROLLMENT_CORR_OPS'
+					)
+					and t.sign_value in ('plus', 'minus')
+				group by t.sharer_id
+			),
+			ops_fixing_calc as (
+				select
+					ofl.sharer_id,
+					ba.balance_end_raw - fs.total_value as gss_value
+				from ops_fixing_last ofl
+				left join ops_fixing_sum fs on fs.sharer_id = ofl.sharer_id
+				left join t_selection_balance_1301 ba on ba.sharer_id = ofl.sharer_id
+			),
+			operations_after_fixing as (
+				select
+					tc.sharer_id,
+					sum(tc.value) as total_value
+				from tx_credit tc
+				join ops_fixing_last ofl on ofl.sharer_id = tc.sharer_id
+				where tc.operation_type_id = 2
+					and tc.period_date between (ofl.fixing_date + interval '1 day') and p_end_date
+				group by tc.sharer_id
+			),
+			ps_fixing as (
+				select
+					ofl.sharer_id,
+					oaf.total_value as value_income_fixation,
+					(ofl.fixing_date + interval '1 day')::date as horizon_invest_date,
+					extract(year from age(p_end_date::date, ofl.fixing_date + interval '1 day'))::int as number_year5
+				from ops_fixing_last ofl
+				left join operations_after_fixing oaf on oaf.sharer_id = ofl.sharer_id
+			),
+			opd_by_sharer as (
+				-- Не более одной строки на вид выплаты. Даты статусов общие для 1301.
+				select
+					d.sharer_id,
+					max(d.start_date_pay_accum) as start_date_pay_accum,
+					max(d.expected_period) as expected_period,
+					max(d.value_pension_accum) as value_pension_accum,
+					max(d.start_date_pay_period) as start_date_pay_period,
+					max(d.value_pension_period) as value_pension_period,
+					max(d.end_date_pay_pension_period) as end_date_pay_pension_period,
+					max(d.suspend_pay_date) as suspend_pay_date,
+					max(d.restart_pay_date) as restart_pay_date
+				from t_opd_base_1301 d
+				group by d.sharer_id
+			)
+			select
+				b.code::integer,
+				b.contract_number::text as selfnumber_contract,
+				b.code_contract::int,
+				b.status_contract::text,
+				b.status_person,
+				b.sex,
+				b.birth_date::date,
+				b.FUND_OWNER::text,
+				b.sign_date::date,
+				b.go_effective_date::date as go_effect_date,
+				b.close_date::date,
+				null::text as segment,
+				ba.balance_value_start::numeric,
+				te.inpayment_value::numeric,
+				te.inpayment_value_sf::numeric,
+				te.inpayment_value_mk::numeric,
+				ba.balance_end::numeric,
+				ba.balance_end_sf::numeric,
+				ba.balance_end_mk::numeric,
+				opc.gss_value::numeric,
+				pf.value_income_fixation::numeric,
+				pf.horizon_invest_date::date,
+				pf.number_year5::int,
+				opd.start_date_pay_accum::date,
+				opd.expected_period::int,
+				opd.value_pension_accum::numeric,
+				ba.balance_value_accum::numeric,
+				opd.start_date_pay_period::date,
+				opd.value_pension_period::numeric,
+				opd.end_date_pay_pension_period::date,
+				ba.balance_value_period::numeric,
+				coalesce(trc.VALUE_RETURN, 0) + coalesce(trd.VALUE_RETURN, 0)::numeric as VALUE_RETURN,
+				opd.suspend_pay_date::date,
+				opd.restart_pay_date::date, 
+				b.age,
+				case 
+			       	when b.age > 100 
+			       		then 'ПР' 
+			       	when b.status_sharer = 'НП' and thop.sharer_id is not null
+			      		then 'ПР'
+			       	when b.status_contract in ('ДЕ', 'ДСЕ-2', 'ПС')
+			       		then 'ПР'
+			       	when b.status_sharer = 'НП'
+			       		then 'НП'
+			       	when b.status_sharer = 'ПВ'
+			       		then 'ПВ'
+			       	else 'ПР'
+			    end as TYPE_GROUP,
+				vif.valueinpaymentfirst::numeric,
+				vif.valueinpaymentfirst_sf::numeric,
+				vif.valueinpaymentfirst_mk::numeric,
+				vif.dateinpaymentfirst::date,
+				b.fund_source::text
+			from t_base_1301 b
+			left join balance_agg ba on ba.sharer_id = b.sharer_id
+			left join tx_enrollment te on te.sharer_id = b.sharer_id
+			left join value_inpayment_first vif on vif.sharer_id = b.sharer_id
+			left join ps_fixing pf on pf.sharer_id = b.sharer_id
+			left join opd_by_sharer opd on opd.sharer_id = b.sharer_id
+			left join tx_returns_credit trc on trc.sharer_id = b.sharer_id
+			left join tx_returns_debit trd on trd.sharer_id = b.sharer_id
+			left join tx_has_one_pay thop on thop.sharer_id = b.sharer_id
+			left join ops_fixing_calc opc on opc.sharer_id = b.sharer_id;
+
+	exception when others then
+		raise exception 'ERROR: %', sqlerrm;
+
+	END;
 $function$
 ;
