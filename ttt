@@ -1,1 +1,6 @@
-case when dateDiff(year,[natural].[BIRTH_DATE],@endDate) > 100 then 98 else cast((dateDiff(day,[natural].[BIRTH_DATE],@endDate) / 365.25) as int) end as [AGE] --  [Возраст]
+case
+    when extract(year from p_end_date)
+       - extract(year from b.birth_date) > 100
+    then 98
+    else trunc((p_end_date - b.birth_date::date) / 365.25)::integer
+end as age,
