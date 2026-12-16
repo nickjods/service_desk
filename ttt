@@ -675,7 +675,10 @@ AS $function$
 			ops_fixing_sum as (
 				select
 					t.sharer_id,
-					sum(t.value) as total_value
+					sum(case
+						when t.sign_value = 'plus' then t.value
+						when t.sign_value = 'minus' then -t.value
+					end) as total_value
 				from tc_fixing_prepare t
 				join ops_fixing_last ofl
 					on ofl.sharer_id = t.sharer_id
@@ -684,7 +687,6 @@ AS $function$
 						'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
 						'PENSION_INVESTMENT_REVENUE_ENROLLMENT_CORR_OPS'
 					)
-					-- В исходном CASE оба направления используют значение без смены знака.
 					and t.sign_value in ('plus', 'minus')
 				group by t.sharer_id
 			),
