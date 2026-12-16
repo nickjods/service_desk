@@ -650,52 +650,50 @@ AS $function$
 				group by tc.sharer_id
 			),
 			ops_fixing_last as (
-				select distinct on (ofd.sharer_id)
+				-- Для расчёта нужна только дата последней фиксации участников отчёта.
+				select
 					ofd.sharer_id,
-					of2.fixing_date
+					max(of2.fixing_date) as fixing_date
 				from back_office.ops_fixing_details ofd
 				join back_office.ops_fixing of2 on of2.id = ofd.ops_fixing_id
 				where of2.fixing_date <= p_end_date
-				order by ofd.sharer_id, of2.fixing_date desc, of2.id desc
+					and exists (
+						select 1
+						from t_base_1301 b
+						where b.sharer_id = ofd.sharer_id
+					)
+				group by ofd.sharer_id
 			),
 			tc_fixing_prepare as (
-				select 
-					sharer_id, 
-					effective_date, 
-					value, 
-					operation_type_code, 
-					sign_value, 
-					credit_mnemonics as mnemonics 
-				from tx_credit
+				-- Сохраняем обе стороны проводки, в том числе при совпадении участников.
+				select c.sharer_id, c.effective_date, c.value, c.operation_type_code, c.sign_value
+				from tx_credit c
 				union all
-				select 
-					sharer_id, 
-					effective_date, 
-					value, 
-					operation_type_code, 
-					sign_value, 
-					debit_mnemonics as mnemonics 
-				from tx_debit
+				select d.sharer_id, d.effective_date, d.value, d.operation_type_code, d.sign_value
+				from tx_debit d
+			),
+			ops_fixing_sum as (
+				select
+					t.sharer_id,
+					sum(t.value) as total_value
+				from tc_fixing_prepare t
+				join ops_fixing_last ofl
+					on ofl.sharer_id = t.sharer_id
+					and t.effective_date > ofl.fixing_date
+				where t.operation_type_code in (
+						'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
+						'PENSION_INVESTMENT_REVENUE_ENROLLMENT_CORR_OPS'
+					)
+					-- В исходном CASE оба направления используют значение без смены знака.
+					and t.sign_value in ('plus', 'minus')
+				group by t.sharer_id
 			),
 			ops_fixing_calc as (
 				select
 					ofl.sharer_id,
-					ba.balance_end_raw - clc.value as gss_value
+					ba.balance_end_raw - fs.total_value as gss_value
 				from ops_fixing_last ofl
-				left join lateral (
-					select
-						sum(case
-							when t.sign_value = 'plus' then t.value
-							when t.sign_value = 'minus' then t.value
-						end) as value
-					from tc_fixing_prepare t 
-					where t.sharer_id = ofl.sharer_id
-						and t.operation_type_code in (
-							'PENSION_INVESTMENT_REVENUE_ENROLLMENT',
-				    		'PENSION_INVESTMENT_REVENUE_ENROLLMENT_CORR_OPS'
-						)
-				    	and t.effective_date > ofl.fixing_date
-				) clc on true
+				left join ops_fixing_sum fs on fs.sharer_id = ofl.sharer_id
 				left join t_selection_balance_1301 ba on ba.sharer_id = ofl.sharer_id
 			),
 			operations_after_fixing as (
