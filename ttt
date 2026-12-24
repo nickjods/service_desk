@@ -1,13 +1,4085 @@
-case
-    when ps.period_investment_horizont = 1
-    then make_date(
-        extract(year from p_end_date + interval '1 month')::integer,
-        12, 31
-    )
-    when ps.period_investment_horizont <> 1
-    then make_date(
-        extract(year from sb.effective_date)::integer
-        + ps.period_investment_horizont::integer - 1,
-        12, 31
-    )
-end as date_investment_horizont,
+-- DROP FUNCTION actuary.get_surrender_value(text, int4, date, int4, int4);
+
+CREATE OR REPLACE FUNCTION actuary.get_surrender_value(p_calc_type text, p_sharer_id integer, p_calc_date date, p_individual_id integer, p_application_termination_contract_id integer DEFAULT NULL::integer)
+ RETURNS TABLE(s_vykup numeric, s_vznos numeric, s_dd numeric, s_mgd numeric, s_vosp numeric, s_vypl numeric, s_perevod numeric, s_finrez numeric, k1 numeric, k2 numeric, k3 numeric, k4 numeric, kf numeric, d numeric, details_json jsonb)
+ LANGUAGE plpgsql
+AS $function$
+	declare
+		v_calc_datetime timestamp;
+		v_service_type text;
+		v_is_nonstandard bool;
+		v_round_type text = 'CALC_REDEMPTION_SUM';
+	begin
+		if p_calc_type is null then
+			raise exception 'Calculation type is null';
+		end if;
+		if p_sharer_id is null then
+			raise exception 'Sharer id is null';
+		end if;
+		if p_calc_date is null then
+			raise exception 'Calculation date is null';
+		end if;
+	
+		v_calc_datetime = p_calc_date::timestamp + interval '23 hours 59 minutes';
+		
+		/*Справочник: параметр - переменная.
+		"Sвык" 		- s_vykup,
+		"Sвзн j" 	- s_vznos,
+		"Sдд j" 	- s_dd,
+		"Sмгд j" 	- s_mgd,
+		"Sвосп j" 	- s_vosp,
+		"Sвыпл j" 	- s_vypl,
+ 		"Sперевод j" - s_perevod,
+		"Sфинрез j"	 - s_finrez*/
+		
+		select
+			c.service_type,
+			(c.nonstandard_reason_id is not null)
+		into v_service_type, v_is_nonstandard
+		from ourpension.sharer s
+		join ourpension.contract c on c.id = s.contract_id
+		where s.id = p_sharer_id;
+	
+		--Расчёт выкупной суммы участникам по договорам НПО при расторжении.
+		if ((p_calc_type = 'FULL' or p_calc_type = 'TRANSFER') and v_service_type = 'NPO') and v_is_nonstandard = false and p_individual_id is null then
+			return query 
+				with recursive base as (
+					select
+						s.id,
+						s.contract_id,
+						case
+							when c.individual_id = s.individual_id
+							then 'Вкладчик'
+							when appl.individual_id = c.individual_id
+								and appl.individual_id != s.individual_id 
+							then 'Вкладчик'
+							when appl.individual_id = s.individual_id 
+							then 'Участник'
+							else 'Вкладчик'
+						end as who
+					from ourpension.sharer s
+					join ourpension.contract c on c.id = s.contract_id
+					left join lateral (
+						select distinct on (atc.sharer_id)
+							atc.sharer_id,
+							atc.individual_id
+						from ourpension.application_termination_contract atc
+						where atc.sharer_id = s.id
+							and atc."date" <= p_calc_date
+						order by atc.sharer_id, atc."date" desc, atc."version" desc
+					) appl on true
+					where s.id = p_sharer_id
+				),
+				trans_raw_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in ( 
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'NPO' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'FULL'
+				                and sc.direction = 'credit'
+				        )
+						and at2.mnemonics in (
+							select distinct sc.mnemonics 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'NPO' 
+				                and sc.mnemonics is not null
+				                and sc.calculation_type = 'FULL'
+				                and sc.direction = 'credit'
+				        )
+					group by s.id, ot.code, at2.mnemonics
+				),
+				trans_raw_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in (
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'NPO' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'FULL'
+				                and sc.direction = 'debit'
+						)
+					group by s.id, ot.code, at2.mnemonics
+				),
+				trans_calc_credit as (	
+					select
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in(
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+						) as s_vznos,
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_dd'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_dd'
+										)
+						) as s_dd,
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_mgd'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_mgd'
+										)
+						) as s_mgd,
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vosp'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vosp'
+										)
+						) as s_vosp,
+						sum(-trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vypl'
+										)
+						) as s_vypl,
+						sum(-trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_perevod'
+										)
+						) as s_perevod,
+						trc.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'mnemonics', trc.mnemonics,
+								'amount', trc.trans_amount
+							)
+							order by
+								trc.mnemonics
+						) as credit_included_json
+					from trans_raw_credit trc
+					group by trc.id
+				),
+				trans_calc_debit as (	
+					select
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in(
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vznos'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vznos'
+										)
+						) as s_vznos,
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_dd'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_dd'
+										)
+						) as s_dd,
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_mgd'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_mgd'
+										)
+						) as s_mgd,
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vosp'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vosp'
+										)
+						) as s_vosp,
+						sum(trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vypl'
+										)
+						) as s_vypl,
+						sum(trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'NPO' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'FULL'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_perevod'
+										)
+						) as s_perevod,
+						trd.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', trd.operation_name,
+								'amount', trd.trans_amount
+							)
+							order by trd.operation_name
+						) as debit_included_json
+					from trans_raw_debit trd
+					group by trd.id
+				),
+				not_included_trans_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and not exists (
+							select 1
+							from trans_raw_credit trc
+							where trc.operation_name = ot.code
+								and trc.mnemonics = at2.mnemonics
+						)
+					group by s.id, ot.code, at2.mnemonics
+				),
+				not_included_trans_credit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'mnemonics', nit.mnemonics,
+								'amount', nit.trans_amount
+							)
+							order by
+								nit.mnemonics
+						) as credit_not_included_json
+					from not_included_trans_credit nit
+					group by nit.id
+				),
+				not_included_trans_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and not exists (
+							select 1
+							from trans_raw_debit trd
+							where trd.operation_name = ot.code
+						)
+					group by s.id, ot.code
+				),
+				not_included_trans_debit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', nit.operation_name,
+								'amount', nit.trans_amount
+							)
+							order by nit.operation_name
+						) as debit_not_included_json
+					from not_included_trans_debit nit
+					group by nit.id
+				),
+				calc_params as (
+					select
+						coalesce(tcc.s_vznos, 0) + coalesce(tcd.s_vznos, 0) as s_vznos,
+						coalesce(tcc.s_dd, 0) + coalesce(tcd.s_dd, 0) as s_dd,
+						coalesce(tcc.s_mgd, 0) + coalesce(tcd.s_mgd, 0) as s_mgd,
+						coalesce(tcc.s_vosp, 0) + coalesce(tcd.s_vosp, 0) as s_vosp,
+						coalesce(tcc.s_vypl, 0) + coalesce(tcd.s_vypl, 0) as s_vypl,
+						coalesce(tcc.s_perevod, 0) + coalesce(tcd.s_perevod, 0) as s_perevod,
+						(coalesce(tcc.s_vypl, 0) + coalesce(tcd.s_vypl, 0))
+						+ (coalesce(tcc.s_perevod, 0) + coalesce(tcd.s_perevod, 0)) as s_vypl_per
+					from base b
+					left join trans_calc_credit tcc on tcc.id = b.id
+					left join trans_calc_debit tcd on tcd.id = b.id
+				),
+				coeff_params as (
+					select
+						coalesce(t.k1, 1)::numeric as k1,
+						coalesce(t.k2, 1)::numeric as k2,
+						coalesce(t.k3, 1)::numeric as k3,
+						coalesce(t.k4, 1)::numeric as k4,
+						coalesce(t.kf, 1)::numeric as kf,
+						case
+							when t.sharer_id is null
+                    		then jsonb_build_object('code', 'REDEMPTION_COEFF_NOT_FOUND')
+                    		else t.details_json 
+                    	end as details_json
+					from base b
+					left join lateral (
+						select
+							grc.sharer_id,
+							grc.k1,
+							grc.k2,
+							grc.k3,
+							grc.k4,
+							grc.kf,
+							grc.details_json
+						from actuary.get_redemption_coeff(
+							b.id, '{}'::integer[], 'NPO', p_calc_date, b.who, null, null
+						) grc
+						where grc.sharer_id = b.id
+					) t on true
+				),
+				ost_pre_calc as (
+					select
+						tr.id,
+						st.s_ts,
+						tr.mnemonics,
+						tr.operation_name,
+						tr.trans_amount
+					from (
+						select
+							trc.id,
+							trc.mnemonics,
+							trc.operation_name,
+							trc.trans_amount,
+							'credit'::text as direction
+						from trans_raw_credit trc
+					
+					    union all
+					
+					    select
+					        trd.id,
+					        trd.mnemonics,
+					        trd.operation_name,
+					        -trd.trans_amount as trans_amount,
+					        'debit'::text as direction
+					    from trans_raw_debit trd
+					) tr
+					cross join (
+					    values
+					        ('s_vznos'::text),
+					        ('s_dd'::text),
+					        ('s_mgd'::text),
+					        ('s_vosp'::text)
+					) st(s_ts)
+					where exists (
+					    select 1
+					    from actuary.settings_for_redemption_calculation sc
+					    where sc.service_type = 'NPO'
+					      and sc.calculation_type = 'FULL'
+					      and sc.direction = tr.direction
+					      and sc.s_ts = st.s_ts
+					      and sc.operation_type_code = tr.operation_name
+					)
+					and exists (
+					    select 1
+					    from actuary.settings_for_redemption_calculation sc
+					    where sc.service_type = 'NPO'
+					      and sc.calculation_type = 'FULL'
+					      and sc.direction = tr.direction
+					      and sc.s_ts = st.s_ts
+					      and sc.mnemonics = tr.mnemonics
+					)
+				),
+				calc_ost as (
+					select
+						case
+							when opc.s_ts = 's_vznos' then opc.trans_amount * cp.k1
+							when opc.s_ts = 's_dd' then opc.trans_amount * cp.k2
+							when opc.s_ts = 's_mgd' then opc.trans_amount * cp.k3
+							when opc.s_ts = 's_vosp' then opc.trans_amount * cp.k2
+						end as amount_with_k,
+						opc.s_ts,
+						opc.mnemonics,
+						opc.id
+					from ost_pre_calc opc
+					cross join coeff_params cp
+				),
+				calc_ost_by_type as (
+					select
+						s_ts,
+						mnemonics,
+						sum(amount_with_k) as amount_with_k
+					from calc_ost
+					group by s_ts, mnemonics
+				),
+				ost_priority as (
+					select
+						o.s_ts,
+						o.amount_with_k,
+						o.mnemonics,
+						row_number() over (
+							order by
+								case o.s_ts
+									when 's_dd'		then 1
+									when 's_vosp' 	then 2
+									when 's_mgd' 	then 3
+									when 's_vznos'	then 4
+								end,
+								o.mnemonics
+						) as priority
+					from calc_ost_by_type o
+				),
+				write_off as (
+					select
+						o.priority,
+						o.s_ts,
+						o.amount_with_k,
+						o.mnemonics,
+						cp.s_vypl_per * cp1.k4 as payment_before,
+						least(
+							o.amount_with_k,
+							greatest(cp.s_vypl_per * cp1.k4, 0)
+						) as written_off,
+						greatest(
+							o.amount_with_k
+							-
+							least(
+								o.amount_with_k,
+								greatest(cp.s_vypl_per * cp1.k4, 0)
+							),
+							0
+						) as amount_after,
+						greatest(
+							cp.s_vypl_per * cp1.k4
+							-
+							o.amount_with_k,
+							0
+						) as payment_left
+					from ost_priority o
+					cross join calc_params cp
+					cross join coeff_params cp1
+					where o.priority = 1
+					
+					union all
+					
+					select
+						o.priority,
+						o.s_ts,
+						o.amount_with_k,
+						o.mnemonics,
+						w.payment_left as payment_before,
+						least(
+							o.amount_with_k,
+							greatest(w.payment_left, 0)
+						) as written_off,
+						greatest(
+							o.amount_with_k
+							-
+							least(
+								o.amount_with_k,
+								greatest(w.payment_left, 0)
+							),
+							0
+						) as amount_after,
+						greatest(
+							w.payment_left
+							-
+							o.amount_with_k,
+							0
+						) as payment_left
+					from write_off w
+					join ost_priority o on o.priority = w.priority + 1
+				),
+				write_off_json as (
+					select
+						coalesce(
+							jsonb_agg(
+								jsonb_build_object(
+									's_ts', 			w.s_ts,
+									'mnemonics', 		w.mnemonics,
+									'amount_before', 	w.amount_with_k,
+									'payment_before', 	w.payment_before,
+									'written_off', 		w.written_off,
+									'amount_after_kf_d', coalesce((
+										select r.pension
+										from actuary.round_calc_res(
+											v_round_type, 
+											w.amount_after * cp.kf,
+											v_service_type
+										) r
+									), 0),
+									'amount_after', 	w.amount_after,
+									'payment_left',		w.payment_left
+								)
+								order by w.priority
+							),
+							'[]'::jsonb
+						) as write_off_json
+					from write_off w
+					cross join coeff_params cp
+				),
+				calc_vykup as (
+					select
+						(greatest(0,
+							cp1.k1 * coalesce(cp.s_vznos, 0) +
+							cp1.k2 * (coalesce(cp.s_dd, 0) + coalesce(cp.s_vosp, 0)) +
+							cp1.k3 * coalesce(cp.s_mgd, 0) -
+							cp1.k4 * coalesce(cp.s_vypl, 0) -
+							cp1.k4 * coalesce(cp.s_perevod, 0)
+						) * cp1.kf) as s_vykup
+					from calc_params cp
+					cross join coeff_params cp1
+				),
+				sr_npo_prepare as (
+       				select 
+       					greatest(0,
+                    		cp.s_vznos + cp.s_dd + cp.s_mgd + cp.s_vosp
+                    		- cp.s_vypl - cp.s_perevod
+                    	)::numeric as raw_balance,
+               			cp.s_vznos,
+               			cp.s_dd,
+               			cp.s_mgd,
+               			cp.s_vosp,
+               			cp.s_vypl,
+               			cp.s_perevod
+        			from calc_params cp
+    			),
+    			sr_npo as (
+        			select 
+	        			greatest(0,
+	        				sr.raw_balance - coalesce(cv.s_vykup, 0)
+	        			)::numeric as s_sr,
+	               		sr.raw_balance,
+	               		cv.s_vykup
+        			from sr_npo_prepare sr 
+        			cross join calc_vykup cv
+    			)
+				select		
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cv.s_vykup, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vznos, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_dd, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_mgd, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vosp, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vypl, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_perevod, v_service_type) r
+						)
+					, 0)::numeric,
+					null::numeric as s_finrez,
+					coalesce(cp1.k1, 0)::numeric,
+					coalesce(cp1.k2, 0)::numeric,
+					coalesce(cp1.k3, 0)::numeric,
+					coalesce(cp1.k4, 0)::numeric,
+					coalesce(cp1.kf, 0)::numeric,
+					null::numeric as d,
+					jsonb_build_object(
+						'credit_included',
+						coalesce(tcc.credit_included_json, '[]'::jsonb),
+						'credit_not_included',
+						coalesce(nitcj.credit_not_included_json, '[]'::jsonb),
+						
+						'debit_included',
+						coalesce(tcd.debit_included_json, '[]'::jsonb),
+						'debit_not_included',
+						coalesce(nitdj.debit_not_included_json, '[]'::jsonb),
+						'write_off',
+						woj.write_off_json,
+						's_sr',
+						jsonb_build_object(
+			                'amount', 
+			                coalesce(sr.s_sr, 0),
+			                'raw_balance', 
+			                coalesce(sr.raw_balance, 0),
+			                's_vykup_without_share',
+			                coalesce(sr.s_vykup, 0),
+			                'share_applied',
+			                false
+			            ),
+						'exception',
+						jsonb_build_object(
+							'error', cp1.details_json
+						)
+					)::jsonb as details_json
+				from calc_params cp
+				cross join coeff_params cp1
+				cross join calc_vykup cv
+				cross join write_off_json woj
+				cross join sr_npo sr
+				left join trans_calc_credit tcc on true
+				left join trans_calc_debit tcd on true
+				left join not_included_trans_credit_json nitcj on true
+				left join not_included_trans_debit_json nitdj on true;	
+		
+		end if;
+	
+
+		if v_service_type = 'NPO' and p_individual_id is not null then
+		
+		return query
+		    with recursive base as (
+		        select
+		            s.id,
+		            s.contract_id,
+		            s.individual_id,
+		            di.death_date::date as death_date,
+		            ls.code as last_status_code,
+		            ls.status_date as last_status_date,
+		            ss.name as last_status_name,
+		            prev_status.code as previous_status_code,
+		            prev_status.status_name as previous_status_name,
+		            coalesce(s.inheritance_type_code, c.inheritance_type_code) as inheritance_type_code,
+		            case
+		                when s.inheritance_type_code is not null then 'SHARER'
+		                when c.inheritance_type_code is not null then 'CONTRACT'
+		                else null::text
+		            end as inheritance_fallback_source
+		        from ourpension.sharer s
+		        join ourpension.contract c on c.id = s.contract_id
+		        left join lateral (
+		            select
+		                adi.death_date
+		            from ourpension.application_death_info adi
+		            where adi.accepted is not null
+		              and adi.canceled is null
+		              and adi.rejected is null
+		              and adi.individual_id = s.individual_id
+		            order by adi.version desc
+		            limit 1
+		        ) di on true
+		        left join lateral (
+		            select
+		                ssh.code,
+		                ssh.status_date,
+		                ssh.id as status_history_id
+		            from ourpension.sharer_statuses_history ssh
+		            where ssh.sharer_id = s.id
+		              and ssh.status_date < v_calc_datetime
+		            order by ssh.status_date desc, ssh.id desc
+		            limit 1
+		        ) ls on true
+		        left join ourpension.sharer_statuses ss
+		          on ss.code = ls.code
+		        left join lateral (
+		            select
+		                ssh.code,
+		                ss0.name as status_name
+		            from ourpension.sharer_statuses_history ssh
+		            join ourpension.sharer_statuses ss0
+		              on ss0.code = ssh.code
+		            where ssh.sharer_id = s.id
+		              and ls.code = 'IA0'
+		              and (ssh.status_date, ssh.id) <
+		                  (ls.status_date, ls.status_history_id)
+		              and ssh.code <> 'IA0'
+		            order by ssh.status_date desc, ssh.id desc
+		            limit 1
+		        ) prev_status on true
+		        where s.id = p_sharer_id
+		    ),
+		    death_period as (
+		        select
+		            b.death_date,
+		            date_trunc('month', b.death_date)::date as death_month_start,
+		            (date_trunc('month', b.death_date) + interval '1 month')::date
+		                as death_month_end_exclusive
+		        from base b
+		    ),
+		    settings as materialized (
+		        select distinct
+		            sc.direction,
+		            sc.s_ts,
+		            sc.operation_type_code,
+		            sc.mnemonics
+		        from actuary.settings_for_redemption_calculation sc
+		        where sc.service_type = 'NPO'
+		          and sc.calculation_type = 'FULL'
+		          and sc.direction in ('credit', 'debit')
+		          and sc.s_ts in (
+		              's_vznos', 's_dd', 's_mgd', 's_vosp',
+		              's_vypl', 's_perevod', 's_vozvrat', 's_pereplat'
+		          )
+		    ),
+		    trans_all_credit as materialized (
+		        select
+		            s.id,
+		            t.credit_account_id,
+		            t.debit_account_id,
+		            a.owner_sharer_id as side_owner_sharer_id,
+		            t.id as transaction_id,
+		            o.id as operation_id,
+		            o.payment_return_id,
+		            ot.code as operation_name,
+		            at2.mnemonics,
+		            t.effective_date,
+		            t.value::numeric as trans_amount,
+		            'credit'::text as direction
+		        from back_office.transaction t
+		        join back_office.operation o on o.id = t.operation_id
+		        join back_office.operation_type ot on ot.id = o.operation_type_id
+		        join back_office.account a on a.id = t.credit_account_id
+		        join back_office.account_type at2 on at2.id = a.account_type_id
+		        join ourpension.sharer s
+		            on (
+		                s.id = a.owner_sharer_id
+		                or a.owner_individual_id = s.individual_id
+		            )
+		        where s.id = p_sharer_id
+		          and t.effective_date < p_calc_date + 1
+		    ),
+		    trans_all_debit as materialized (
+		        select
+		            s.id,
+		            t.credit_account_id,
+		            t.debit_account_id,
+		            a.owner_sharer_id as side_owner_sharer_id,
+		            t.id as transaction_id,
+		            o.id as operation_id,
+		            o.payment_return_id,
+		            ot.code as operation_name,
+		            at2.mnemonics,
+		            t.effective_date,
+		            t.value::numeric as trans_amount,
+		            'debit'::text as direction
+		        from back_office.transaction t
+		        join back_office.operation o on o.id = t.operation_id
+		        join back_office.operation_type ot on ot.id = o.operation_type_id
+		        join back_office.account a on a.id = t.debit_account_id
+		        join back_office.account_type at2 on at2.id = a.account_type_id
+		        join ourpension.sharer s
+		            on (
+		                s.id = a.owner_sharer_id
+		                or a.owner_individual_id = s.individual_id
+		            )
+		        where s.id = p_sharer_id
+		          and t.effective_date < p_calc_date + 1
+		    ),
+		    trans_source as materialized (
+		        select * from trans_all_credit
+		        union all
+		        select * from trans_all_debit
+		    ),
+		    last_operation_before_close as (
+		        select
+		            t.operation_id,
+		            t.operation_name,
+		            t.effective_date
+		        from trans_source t
+		        join base b on b.id = t.id
+		        where b.last_status_code = 'IA0'
+		          and t.effective_date < b.last_status_date::date + 1
+		        order by t.effective_date desc, t.operation_id desc
+		        limit 1
+		    ),
+		    trans_checked as materialized (
+		        select
+		            t.*,
+		            (
+		                b.last_status_code = 'IA0'
+		                and t.operation_name = 'TRANSFER_TO_INSURED_FUND_RESERVE'
+		                and t.operation_id = loc.operation_id
+		            ) is true as excluded_final_reserve
+		        from trans_source t
+		        join base b on b.id = t.id
+		        left join last_operation_before_close loc on true
+		    ),
+		    pereplat_payment_base as materialized (
+		        select
+		            t.id,
+		            t.transaction_id,
+		            t.operation_id,
+		            t.operation_name,
+		            pm.mnemonics,
+		            t.effective_date,
+		            t.trans_amount,
+		            case
+		                when ad.owner_sharer_id = b.id
+		                    then 'DEBIT_SHARER'
+		                when ac.owner_sharer_id = b.id
+		                 and ad.owner_individual_id = b.individual_id
+		                    then 'CREDIT_SHARER_DEBIT_INDIVIDUAL'
+		                when ad.owner_individual_id = b.individual_id
+		                    then 'DEBIT_INDIVIDUAL'
+		                else 'CREDIT_SHARER'
+		            end::text as pereplat_source,
+		            pm.account_side as pereplat_mnemonics_side
+		        from (
+		            select distinct on (ts.id, ts.transaction_id)
+		                ts.id,
+		                ts.transaction_id,
+		                ts.operation_id,
+		                ts.operation_name,
+		                ts.effective_date,
+		                ts.trans_amount,
+		                ts.credit_account_id,
+		                ts.debit_account_id
+		            from trans_source ts
+		            where ts.payment_return_id is null
+		              and ts.operation_name not in (
+		                  'NPO_RETURN_RPPO_PENSION_PAYMENT', 'NPO_RETURN_REDEMPTION_SUM',
+		                  'NPO_RETURN_SUCCESSOR_PAYMENT', 'NPO_RETURN_NDFL_REDEMPTION'
+		              )
+		            order by ts.id, ts.transaction_id,
+		                     case when ts.direction = 'debit' then 0 else 1 end
+		        ) t
+		        join base b on b.id = t.id
+		        left join back_office.account ac
+		          on ac.id = t.credit_account_id
+		        left join back_office.account ad
+		          on ad.id = t.debit_account_id
+		        left join back_office.account_type atc
+		          on atc.id = ac.account_type_id
+		        left join back_office.account_type atd
+		          on atd.id = ad.account_type_id
+		        cross join death_period dp
+		        join lateral (
+		            select x.mnemonics, x.account_side
+		            from (
+		                values
+		                    (atd.mnemonics, 'DEBIT_ACCOUNT'::text, 1),
+		                    (atc.mnemonics, 'CREDIT_ACCOUNT'::text, 2)
+		            ) x(mnemonics, account_side, priority)
+		            where exists (
+		                select 1
+		                from settings sc
+		                where sc.s_ts = 's_pereplat'
+		                  and sc.direction = 'debit'
+		                  and sc.mnemonics = x.mnemonics
+		            )
+		            order by x.priority
+		            limit 1
+		        ) pm on true
+		        where dp.death_month_end_exclusive is not null
+		          and (
+		              ad.owner_sharer_id = b.id
+		              or ac.owner_sharer_id = b.id
+		              or ad.owner_individual_id = b.individual_id
+		          )
+		          and t.operation_name <> 'TRANSFER_TO_INSURED_FUND_RESERVE'
+		    ),
+		    pereplat_periods as materialized (
+		        select
+		            po.operation_id,
+		            array_agg(distinct al.period_date::date order by al.period_date::date)
+		                filter (where al.period_date is not null) as period_dates,
+		            bool_and(al.period_date::date between dp.death_month_end_exclusive and p_calc_date)
+		                as all_in_period,
+		            bool_or(al.period_date::date between dp.death_month_end_exclusive and p_calc_date)
+		                as any_in_period
+		        from (select distinct operation_id from pereplat_payment_base) po
+		        cross join death_period dp
+		        left join back_office.payment p on p.operation_id = po.operation_id
+		        left join back_office.accrual_detail ad on ad.id = p.accrual_pension_id
+		        left join back_office.accrual_list al on al.id = ad.accrual_list_id
+		        group by po.operation_id
+		    ),
+		    pereplat_period_check as materialized (
+		        select
+		            pb.*,
+		            pp.period_dates,
+		            case
+		                when pp.period_dates is null
+		                    then pb.effective_date::date between dp.death_month_end_exclusive and p_calc_date
+		                when pp.all_in_period then true
+		                when pp.any_in_period then null::boolean
+		                else false
+		            end as in_period
+		        from pereplat_payment_base pb
+		        join pereplat_periods pp on pp.operation_id = pb.operation_id
+		        cross join death_period dp
+		    ),
+		    pereplat_payments as materialized (
+		        select pc.*
+		        from pereplat_period_check pc
+		        where pc.in_period
+		    ),
+		    pereplat_mixed_periods as (
+		        select coalesce(jsonb_agg(jsonb_build_object(
+		            'operation_id', pc.operation_id,
+		            'transaction_id', pc.transaction_id,
+		            'effective_date', pc.effective_date,
+		            'period_dates', pc.period_dates,
+		            'amount', pc.trans_amount,
+		            'reason', 'MIXED_ACCRUAL_PERIODS'
+		        ) order by pc.transaction_id), '[]'::jsonb) as excluded
+		        from pereplat_period_check pc
+		        where pc.in_period is null
+		    ),
+		    pereplat_refunds as materialized (
+		        select distinct on (rt.id, rt.transaction_id)
+		            rt.id,
+		            rt.transaction_id,
+		            rt.operation_id,
+		            rt.operation_name,
+		            rt.mnemonics,
+		            rt.effective_date,
+		            rt.trans_amount,
+		            'PENSION_PAYMENT_RETURN'::text as pereplat_source,
+		            case rt.direction when 'credit' then 'CREDIT_ACCOUNT'
+		                              else 'DEBIT_ACCOUNT' end as pereplat_mnemonics_side,
+		            rt.payment_return_id,
+		            op.operation_id as original_operation_id,
+		            op.operation_name as original_operation_name,
+		            op.effective_date as original_effective_date
+		        from trans_checked rt
+		        join back_office.payment_return pr on pr.id = rt.payment_return_id
+		        join back_office.payment p on p.payment_return_id = pr.id
+		        join pereplat_payments op
+		          on op.id = rt.id and op.operation_id = p.operation_id
+		         and op.operation_name = 'PAYMENT_PENSION'
+		        where rt.payment_return_id is not null
+		          and not rt.excluded_final_reserve
+		          and rt.effective_date >= op.effective_date::date
+		        order by rt.id, rt.transaction_id,
+		                 (rt.direction = 'credit') desc, (rt.side_owner_sharer_id = rt.id) desc nulls last,
+		                 op.effective_date, op.operation_id, op.transaction_id
+		    ),
+		    pereplat_candidates as materialized (
+		        select pp.id, pp.transaction_id, pp.operation_id, pp.operation_name, pp.mnemonics,
+		               pp.effective_date, pp.trans_amount, pp.pereplat_source, pp.pereplat_mnemonics_side,
+		               'debit'::text as direction
+		        from pereplat_payments pp
+		        union all
+		        select r.id, r.transaction_id, r.operation_id, r.operation_name, r.mnemonics,
+		               r.effective_date, r.trans_amount, r.pereplat_source, r.pereplat_mnemonics_side,
+		               'credit'::text as direction
+		        from pereplat_refunds r
+		    ),
+		    trans_mapped as materialized (
+		        select
+		            t.id,
+		            t.transaction_id,
+		            t.operation_id,
+		            t.operation_name,
+		            t.mnemonics,
+		            t.effective_date,
+		            t.trans_amount,
+		            t.direction,
+		            st.s_ts,
+		            null::text as pereplat_source,
+		            null::text as pereplat_mnemonics_side
+		        from trans_checked t
+		        cross join death_period dp
+		        cross join (
+		            values
+		                ('s_vznos'::text),
+		                ('s_dd'::text),
+		                ('s_mgd'::text),
+		                ('s_vosp'::text),
+		                ('s_vypl'::text),
+		                ('s_perevod'::text),
+		                ('s_vozvrat'::text)
+		        ) st(s_ts)
+		        where not t.excluded_final_reserve
+		            and t.side_owner_sharer_id = t.id
+		          and (
+		              (
+		                  st.s_ts = 's_vozvrat'
+		                  and exists (
+		                      select 1
+		                      from settings sc
+		                      where sc.direction = t.direction
+		                        and sc.s_ts = st.s_ts
+		                        and sc.mnemonics = t.mnemonics
+		                  )
+		              )
+		              or
+		              (
+		                  st.s_ts in ('s_vznos', 's_dd', 's_mgd', 's_vosp')
+		                  and exists (
+		                      select 1
+		                      from settings sc
+		                      where sc.direction = t.direction
+		                        and sc.s_ts = st.s_ts
+		                        and sc.operation_type_code = t.operation_name
+		                  )
+		                  and exists (
+		                      select 1
+		                      from settings sc
+		                      where sc.direction = t.direction
+		                        and sc.s_ts = st.s_ts
+		                        and sc.mnemonics = t.mnemonics
+		                  )
+		              )
+		              or
+		              (
+		                  st.s_ts in ('s_vypl', 's_perevod')
+		                  and exists (
+		                      select 1
+		                      from settings sc
+		                      where sc.direction = t.direction
+		                        and sc.s_ts = st.s_ts
+		                        and sc.operation_type_code = t.operation_name
+		                  )
+		                  and (
+		                      t.direction = 'debit'
+		                      or exists (
+		                          select 1
+		                          from settings sc
+		                          where sc.direction = 'credit'
+		                            and sc.mnemonics = t.mnemonics
+		                      )
+		                  )
+		              )
+		          )
+		          and (
+		              st.s_ts <> 's_vozvrat'
+		              or not exists (
+		                  select 1
+		                  from pereplat_candidates pc
+		                  where pc.id = t.id
+		                    and pc.transaction_id = t.transaction_id
+		              )
+		          )
+		          and (
+		              st.s_ts = 's_vozvrat'
+		              or not exists (
+		                  select 1
+		                  from settings sr
+		                  where sr.s_ts = 's_vozvrat'
+		                    and sr.direction = t.direction
+		                    and sr.mnemonics = t.mnemonics
+		              )
+		          )
+		
+		        union all
+		
+		        select
+		            pc.id,
+		            pc.transaction_id,
+		            pc.operation_id,
+		            pc.operation_name,
+		            pc.mnemonics,
+		            pc.effective_date,
+		            pc.trans_amount,
+		            pc.direction,
+		            's_pereplat'::text as s_ts,
+		            pc.pereplat_source,
+		            pc.pereplat_mnemonics_side
+		        from pereplat_candidates pc
+		    ),
+		    trans_included as materialized (
+		        select t.*
+		        from trans_checked t
+		        where not t.excluded_final_reserve
+		          and exists (
+		              select 1
+		              from trans_mapped m
+		              where m.transaction_id = t.transaction_id
+		                and m.direction = t.direction
+		          )
+		    ),
+		    trans_not_included as materialized (
+		        select t.*
+		        from trans_checked t
+		        where t.excluded_final_reserve
+		           or not exists (
+		               select 1
+		               from trans_mapped m
+		               where m.transaction_id = t.transaction_id
+		                 and m.direction = t.direction
+		           )
+		    ),
+		    trans_amounts as (
+		        select
+		            m.*,
+		            case
+		                when m.s_ts = 's_pereplat'
+		                    then case when m.direction = 'debit'
+		                              then m.trans_amount else -m.trans_amount end
+		                when m.s_ts in ('s_vznos', 's_dd', 's_mgd', 's_vosp', 's_vozvrat')
+		                    then case when m.direction = 'credit'
+		                              then m.trans_amount else -m.trans_amount end
+		                else case when m.direction = 'credit'
+		                          then -m.trans_amount else m.trans_amount end
+		            end as signed_amount
+		        from trans_mapped m
+		    ),
+		    trans_calc_credit as (
+		        select
+		            id,
+		            sum(signed_amount) filter (where s_ts = 's_vznos') as s_vznos,
+		            sum(signed_amount) filter (where s_ts = 's_dd') as s_dd,
+		            sum(signed_amount) filter (where s_ts = 's_mgd') as s_mgd,
+		            sum(signed_amount) filter (where s_ts = 's_vosp') as s_vosp,
+		            sum(signed_amount) filter (where s_ts = 's_vypl') as s_vypl,
+		            sum(signed_amount) filter (where s_ts = 's_perevod') as s_perevod,
+		            sum(signed_amount) filter (where s_ts = 's_vozvrat') as s_vozvrat,
+		            sum(signed_amount) filter (where s_ts = 's_pereplat') as s_pereplat
+		        from trans_amounts
+		        where direction = 'credit'
+		        group by id
+		    ),
+		    trans_calc_debit as (
+		        select
+		            id,
+		            sum(signed_amount) filter (where s_ts = 's_vznos') as s_vznos,
+		            sum(signed_amount) filter (where s_ts = 's_dd') as s_dd,
+		            sum(signed_amount) filter (where s_ts = 's_mgd') as s_mgd,
+		            sum(signed_amount) filter (where s_ts = 's_vosp') as s_vosp,
+		            sum(signed_amount) filter (where s_ts = 's_vypl') as s_vypl,
+		            sum(signed_amount) filter (where s_ts = 's_perevod') as s_perevod,
+		            sum(signed_amount) filter (where s_ts = 's_vozvrat') as s_vozvrat,
+		            sum(signed_amount) filter (where s_ts = 's_pereplat') as s_pereplat
+		        from trans_amounts
+		        where direction = 'debit'
+		        group by id
+		    ),
+		    trans_included_json as (
+		        select
+		            id,
+		            coalesce(
+		                jsonb_agg(
+		                    jsonb_build_object(
+		                        'operation_name', operation_name,
+		                        'mnemonics', mnemonics,
+		                        'amount', trans_amount
+		                    ) order by operation_name, mnemonics
+		                ) filter (where direction = 'credit'),
+		                '[]'::jsonb
+		            ) as credit_included_json,
+		            coalesce(
+		                jsonb_agg(
+		                    jsonb_build_object(
+		                        'operation_name', operation_name,
+		                        'mnemonics', mnemonics,
+		                        'amount', trans_amount
+		                    ) order by operation_name, mnemonics
+		                ) filter (where direction = 'debit'),
+		                '[]'::jsonb
+		            ) as debit_included_json
+		        from (
+		            select
+		                id,
+		                direction,
+		                operation_name,
+		                mnemonics,
+		                sum(trans_amount) as trans_amount
+		            from trans_included
+		            group by id, direction, operation_name, mnemonics
+		        ) a
+		        group by id
+		    ),
+		    trans_not_included_json as (
+		        select
+		            id,
+		            coalesce(
+		                jsonb_agg(
+		                    jsonb_build_object(
+		                        'operation_name', operation_name,
+		                        'mnemonics', mnemonics,
+		                        'amount', trans_amount,
+		                        'reason', case
+		                            when excluded_final_reserve
+		                                then 'FINAL_TRANSFER_TO_INSURED_FUND_RESERVE'
+		                            else 'NOT_MAPPED'
+		                        end
+		                    ) order by operation_name, mnemonics
+		                ) filter (where direction = 'credit'),
+		                '[]'::jsonb
+		            ) as credit_not_included_json,
+		            coalesce(
+		                jsonb_agg(
+		                    jsonb_build_object(
+		                        'operation_name', operation_name,
+		                        'mnemonics', mnemonics,
+		                        'amount', trans_amount,
+		                        'reason', case
+		                            when excluded_final_reserve
+		                                then 'FINAL_TRANSFER_TO_INSURED_FUND_RESERVE'
+		                            else 'NOT_MAPPED'
+		                        end
+		                    ) order by operation_name, mnemonics
+		                ) filter (where direction = 'debit'),
+		                '[]'::jsonb
+		            ) as debit_not_included_json
+		        from (
+		            select
+		                id,
+		                direction,
+		                operation_name,
+		                mnemonics,
+		                excluded_final_reserve,
+		                sum(trans_amount) as trans_amount
+		            from trans_not_included
+		            group by id, direction, operation_name, mnemonics, excluded_final_reserve
+		        ) a
+		        group by id
+		    ),
+		    successors_share as (
+		        select b.id, a.application_id,
+		               a.num / nullif(a.den, 0) as d,
+		               a.num, a.den
+		        from base b
+		        left join lateral (
+		            select ip.id as application_id,
+		                   ip.share_numerator::numeric as num,
+		                   ip.share_denominator::numeric as den
+		            from ourpension.inherited_payment ip
+		            left join ourpension.inherited_payment_data ipd on ipd.inherited_payment_id = ip.id
+		            where b.id = coalesce(ipd.sharer_id, ip.sharer_id)
+		              and ip.inheritor_id = p_individual_id
+		              and ip."date" <= p_calc_date
+		            order by ip."date" desc, ip.id desc
+		            limit 1
+		        ) a on true
+		    ),
+		    account_balance as materialized (
+		        select count(*) as row_count,
+		               sum(coalesce(bl.total_credit, 0)::numeric 
+		               			- coalesce(bl.total_debit, 0)::numeric) as actual_balance
+		        from back_office.account a
+		        join back_office.balance bl on bl.account_id = a.id
+		        where a.owner_sharer_id = p_sharer_id
+		          and p_calc_date between bl.start_date and bl.end_date
+		    ),
+		    decision_scope as materialized (
+		        select ipc.id as decision_id,
+		               ipc.inherited_payment_id as application_id,
+		               ipc.inheritance_pension_calculation_id as parent_id,
+		               coalesce(ipc.created, ipc.accepted::date, ipc.completed::date) as decision_date,
+		               case
+		                   when ipc.completed < p_calc_date + 1 then 'Исполнено'
+		                   when ipc.accepted < p_calc_date + 1 then 'Принято'
+		                   else 'Сформировано'
+		               end as decision_status,
+		               ip.share_numerator::numeric as num,
+		               ip.share_denominator::numeric as den
+		        from base b
+		        join back_office.inheritance_pension_calculation ipc on ipc.sharer_id = b.id
+		        left join ourpension.inherited_payment ip on ip.id = ipc.inherited_payment_id
+		        where coalesce(ipc.created, ipc.accepted::date, ipc.completed::date) <= p_calc_date
+		          and (ipc.rejected is null or ipc.rejected >= p_calc_date + 1)
+		          and (ipc.canceled is null or ipc.canceled >= p_calc_date + 1)
+		          and ipc.refusal_reason_id is null
+		          and (b.death_date is null or ipc.death_date is null or ipc.death_date = b.death_date)
+		    ),
+		    current_decision as (
+		        select ds.decision_date, ds.decision_id
+		        from decision_scope ds
+		        join successors_share ss on ss.application_id = ds.application_id
+		        where ds.parent_id is null
+		        order by ds.decision_date, ds.decision_id
+		        limit 1
+		    ),
+		    decision_amounts as materialized (
+		        select distinct on (ds.decision_id)
+		               ds.*, det.value_pension::numeric as amount, det.id as detail_id,
+		               count(det.id) over (partition by ds.decision_id) as detail_count
+		        from decision_scope ds
+		        left join back_office.inheritance_pension_calculation_details det
+		          on det.inheritance_pension_calculation_id = ds.decision_id
+		        order by ds.decision_id, det.version desc nulls last, det.id desc
+		    ),
+		    previous_decisions as materialized (
+		        select da.*,
+		               row_number() over (order by da.decision_date, da.decision_id) as seq,
+		               count(*) filter (where da.parent_id is null)
+		                   over (partition by da.application_id) as primary_count
+		        from decision_amounts da
+		        left join current_decision cur on true
+		        where cur.decision_id is null
+		           or (da.decision_date, da.decision_id) < (cur.decision_date, cur.decision_id)
+		    ),
+		    share_remainder(seq, num_left, den_left) as (
+		        select 0::bigint, 1::numeric, 1::numeric
+		        union all
+		        select p.seq,
+		               case when p.parent_id is not null then r.num_left
+		                    else r.num_left * div(l.common_den, r.den_left)
+		                         - p.num * div(l.common_den, nullif(p.den, 0)) end,
+		               case when p.parent_id is not null then r.den_left else l.common_den end
+		        from share_remainder r
+		        join previous_decisions p on p.seq = r.seq + 1
+		        cross join lateral (select lcm(r.den_left, nullif(p.den, 0)) as common_den) l
+		        where r.den_left > 0
+		    ),
+		    decision_summary as (
+		        select count(*) as decision_count,
+		               coalesce(sum(p.amount), 0) as previous_amount,
+		               count(*) filter (where p.amount is null or p.amount < 0
+		                                or p.amount <> round(p.amount, 2)) as invalid_amounts,
+		               count(*) filter (where p.parent_id is null and (
+		                   p.num is null or p.den is null or p.num <= 0 or p.den <= 0
+		                   or p.num > p.den or p.primary_count > 1
+		               )) as invalid_shares,
+		               min(p.amount) 
+		               	filter (where p.parent_id is null and p.num * ss.den = ss.num * p.den) as equal_min,
+		               max(p.amount) 
+		               	filter (where p.parent_id is null and p.num * ss.den = ss.num * p.den) as equal_max,
+		               coalesce(jsonb_agg(jsonb_build_object(
+		                   'decision_id', p.decision_id, 'application_id', p.application_id,
+		                   'detail_id', p.detail_id, 'detail_count', coalesce(p.detail_count, 0),
+		                   'date', p.decision_date, 'status', p.decision_status, 'amount', p.amount,
+		                   'share_numerator', p.num, 'share_denominator', p.den,
+		                   'parent_id', p.parent_id
+		               ) order by p.seq), '[]'::jsonb) as previous_details
+		        from previous_decisions p
+		        cross join successors_share ss
+		    ),
+		    balance_limit as (
+		        select ab.row_count, ab.actual_balance, posted.completed_amount,
+		               case when ab.actual_balance is not null
+		                    then greatest(trunc(ab.actual_balance, 2), 0) + posted.completed_amount
+		               end as full_limit
+		        from account_balance ab
+		        cross join (
+		            select coalesce(sum(da.amount) filter (
+		                where da.decision_status = 'Исполнено' and da.amount > 0
+		            ), 0) as completed_amount
+		            from decision_amounts da
+		        ) posted
+		    ),
+		    posted_successor as (
+		        select least(bl.completed_amount, greatest(coalesce(sum(t.signed_amount), 0), 0))
+		                   as mapped_completed_amount
+		        from balance_limit bl
+		        left join trans_amounts t
+		          on t.s_ts in ('s_vypl', 's_perevod')
+		         and t.operation_name in ('PAYMENT_SUCCESSOR', 'NPO_NDFL_SUCCESSOR')
+		        group by bl.completed_amount
+		    ),
+		    calc_params as (
+		        select
+		            coalesce(tcc.s_vznos, 0) + coalesce(tcd.s_vznos, 0) as s_vznos,
+		            coalesce(tcc.s_dd, 0) + coalesce(tcd.s_dd, 0) as s_dd,
+		            coalesce(tcc.s_mgd, 0) + coalesce(tcd.s_mgd, 0) as s_mgd,
+		            coalesce(tcc.s_vosp, 0) + coalesce(tcd.s_vosp, 0) as s_vosp,
+		            coalesce(tcc.s_vypl, 0) + coalesce(tcd.s_vypl, 0) as s_vypl,
+		            coalesce(tcc.s_perevod, 0) + coalesce(tcd.s_perevod, 0) as s_perevod,
+		            coalesce(tcc.s_vozvrat, 0) + coalesce(tcd.s_vozvrat, 0) as s_vozvrat,
+		            coalesce(tcc.s_pereplat, 0) + coalesce(tcd.s_pereplat, 0) as s_pereplat,
+		            coalesce(tcc.s_vypl, 0) + coalesce(tcd.s_vypl, 0)
+		              + coalesce(tcc.s_perevod, 0) + coalesce(tcd.s_perevod, 0)
+		              - ps.mapped_completed_amount as s_vypl_per,
+		            ps.mapped_completed_amount,
+		            coalesce(ss.d, 1) as d,
+		            ss.d as original_d,
+		            (ss.d is null) as share_not_found
+		        from base b
+		        cross join posted_successor ps
+		        left join trans_calc_credit tcc on tcc.id = b.id
+		        left join trans_calc_debit tcd on tcd.id = b.id
+		        left join successors_share ss on ss.id = b.id
+		    ),
+		    coeff_raw as materialized (
+		        select
+		            grc.k1::numeric as k1,
+		            grc.k2::numeric as k2,
+		            grc.k3::numeric as k3,
+		            grc.k4::numeric as k4,
+		            grc.kf::numeric as kf,
+		            grc.details_json::jsonb as details_json,
+		            nullif(btrim(grc.inheritance_on_pay::text), '') as inheritance_on_pay,
+		            nullif(btrim(grc.inheritance_on_accum::text), '') as inheritance_on_accum
+		        from base b
+		        cross join lateral actuary.get_redemption_coeff(
+		            b.id,
+		            '{}'::integer[],
+		            'NPO',
+		            p_calc_date,
+		            'Правопреемники',
+		            null,
+		            null
+		        ) grc
+		        where grc.sharer_id = b.id
+		    ),
+		    coeff_aggregated as (
+		        select
+		            count(*) as source_row_count,
+		            max(r.k1) as k1,
+		            count(distinct r.k1) as k1_value_count,
+		            max(r.k2) as k2,
+		            count(distinct r.k2) as k2_value_count,
+		            max(r.k3) as k3,
+		            count(distinct r.k3) as k3_value_count,
+		            max(r.k4) as k4,
+		            count(distinct r.k4) as k4_value_count,
+		            max(r.kf) as kf,
+		            count(distinct r.kf) as kf_value_count,
+		            case
+		                when bool_or(r.inheritance_on_pay = 'ПредусмотрПериодНакоплИВыплат')
+		                    then 'ПредусмотрПериодНакоплИВыплат'
+		                when bool_or(r.inheritance_on_pay = 'ПредусмотрПериодВыплат')
+		                    then 'ПредусмотрПериодВыплат'
+		                when bool_or(r.inheritance_on_pay = 'НеПредусмотрено')
+		                    then 'НеПредусмотрено'
+		                else max(r.inheritance_on_pay)
+		            end as inheritance_on_pay,
+		            coalesce(bool_or(r.inheritance_on_pay not in (
+		                'ПредусмотрПериодНакоплИВыплат',
+		                'ПредусмотрПериодВыплат',
+		                'НеПредусмотрено'
+		            )), false) as pay_invalid_value,
+		            case
+		                when bool_or(r.inheritance_on_accum = 'ПредусмотрПериодНакоплИВыплат')
+		                    then 'ПредусмотрПериодНакоплИВыплат'
+		                when bool_or(r.inheritance_on_accum = 'ПредусмотрПериодНакопл')
+		                    then 'ПредусмотрПериодНакопл'
+		                when bool_or(r.inheritance_on_accum = 'НеПредусмотрено')
+		                    then 'НеПредусмотрено'
+		                else max(r.inheritance_on_accum)
+		            end as inheritance_on_accum,
+		            coalesce(bool_or(r.inheritance_on_accum not in (
+		                'ПредусмотрПериодНакоплИВыплат',
+		                'ПредусмотрПериодНакопл',
+		                'НеПредусмотрено'
+		            )), false) as accum_invalid_value,
+		            jsonb_agg(r.details_json) as source_details,
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    'k1', r.k1,
+		                    'k2', r.k2,
+		                    'k3', r.k3,
+		                    'k4', r.k4,
+		                    'kf', r.kf,
+		                    'inheritance_on_pay', r.inheritance_on_pay,
+		                    'inheritance_on_accum', r.inheritance_on_accum
+		                )
+		            ), '[]'::jsonb) as source_rows
+		        from coeff_raw r
+		    ),
+		    coeff_params as (
+		        select
+		            case
+		                when t.k1_value_count > 1 then null::numeric
+		                else coalesce(t.k1, 1)::numeric
+		            end as k1,
+		            case
+		                when t.k2_value_count > 1 then null::numeric
+		                else coalesce(t.k2, 1)::numeric
+		            end as k2,
+		            case
+		                when t.k3_value_count > 1 then null::numeric
+		                else coalesce(t.k3, 1)::numeric
+		            end as k3,
+		            case
+		                when t.k4_value_count > 1 then null::numeric
+		                else coalesce(t.k4, 1)::numeric
+		            end as k4,
+		            case
+		                when t.kf_value_count > 1 then null::numeric
+		                else coalesce(t.kf, 1)::numeric
+		            end as kf,
+		            (
+		                t.k1_value_count > 1 or t.k2_value_count > 1
+		                or t.k3_value_count > 1 or t.k4_value_count > 1
+		                or t.kf_value_count > 1
+		            ) as coeff_conflict,
+		            to_jsonb(array_remove(array[
+		                case when t.k1_value_count > 1 then 'k1'::text end,
+		                case when t.k2_value_count > 1 then 'k2'::text end,
+		                case when t.k3_value_count > 1 then 'k3'::text end,
+		                case when t.k4_value_count > 1 then 'k4'::text end,
+		                case when t.kf_value_count > 1 then 'kf'::text end
+		            ], null::text)) as conflicting_coefficients,
+		            case
+		                when t.source_row_count = 0
+		                    then jsonb_build_object('code', 'REDEMPTION_COEFF_NOT_FOUND')
+		                when t.source_row_count = 1
+		                    then nullif(t.source_details -> 0, 'null'::jsonb)
+		                else jsonb_build_object('source_details', t.source_details)
+		            end as details_json,
+		            t.source_row_count,
+		            t.source_rows,
+		            t.inheritance_on_pay,
+		            t.inheritance_on_accum,
+		            t.pay_invalid_value,
+		            t.accum_invalid_value,
+		            b.inheritance_type_code,
+		            b.inheritance_fallback_source,
+		            (
+		                t.inheritance_on_pay is not null
+		                or t.inheritance_on_accum is not null
+		            ) as use_coeff_inheritance
+		        from base b
+		        cross join coeff_aggregated t
+		    ),
+		    inheritance_source as (
+		        select
+		            case
+		                when cp.use_coeff_inheritance then cp.inheritance_on_pay
+		                else case cp.inheritance_type_code
+		                    when 'FULL_INHERITANCE'
+		                        then 'ПредусмотрПериодНакоплИВыплат'
+		                    when 'PAYOUT_INHERITANCE'
+		                        then 'ПредусмотрПериодВыплат'
+		                    when 'INHERITANCE_EXCLUDED'
+		                        then 'НеПредусмотрено'
+		                    else null::text
+		                end
+		            end as inheritance_on_pay,
+		            case
+		                when cp.use_coeff_inheritance then cp.inheritance_on_accum
+		                else case cp.inheritance_type_code
+		                    when 'FULL_INHERITANCE'
+		                        then 'ПредусмотрПериодНакоплИВыплат'
+		                    when 'FUNDED_INHERITANCE'
+		                        then 'ПредусмотрПериодНакопл'
+		                    when 'INHERITANCE_EXCLUDED'
+		                        then 'НеПредусмотрено'
+		                    else null::text
+		                end
+		            end as inheritance_on_accum,
+		            cp.inheritance_type_code,
+		            case
+		                when cp.use_coeff_inheritance then 'PRODUCT_LINE'
+		                when cp.inheritance_type_code is not null then 'CONTRACT'
+		                else 'PRODUCT_LINE'
+		            end as inheritance_source_type,
+		            (cp.use_coeff_inheritance and cp.pay_invalid_value) as pay_invalid_value,
+		            (cp.use_coeff_inheritance and cp.accum_invalid_value) as accum_invalid_value
+		        from coeff_params cp
+		    ),
+		    inheritance_classified as (
+		        select
+		            src.*,
+		            case
+		                when src.pay_invalid_value or src.accum_invalid_value
+		                    then 'UNRESOLVED'
+		                when src.inheritance_on_pay in (
+		                        'ПредусмотрПериодНакоплИВыплат',
+		                        'ПредусмотрПериодВыплат'
+		                     )
+		                 and src.inheritance_on_accum in (
+		                        'ПредусмотрПериодНакоплИВыплат',
+		                        'ПредусмотрПериодНакопл'
+		                     )
+		                    then 'FULL'
+		                when (src.inheritance_on_pay is null
+		                      or src.inheritance_on_pay = 'НеПредусмотрено')
+		                 and src.inheritance_on_accum = 'ПредусмотрПериодНакопл'
+		                    then 'ACCUM_ONLY'
+		                when src.inheritance_on_pay = 'ПредусмотрПериодВыплат'
+		                 and (src.inheritance_on_accum is null
+		                      or src.inheritance_on_accum = 'НеПредусмотрено')
+		                    then 'PAY_ONLY'
+		                when coalesce(
+		                        src.inheritance_on_pay,
+		                        src.inheritance_on_accum
+		                     ) = 'НеПредусмотрено'
+		                 and (src.inheritance_on_pay is null
+		                      or src.inheritance_on_pay = 'НеПредусмотрено')
+		                 and (src.inheritance_on_accum is null
+		                      or src.inheritance_on_accum = 'НеПредусмотрено')
+		                    then 'EXCLUDED'
+		                else 'UNRESOLVED'
+		            end::text as inheritance_type
+		        from inheritance_source src
+		    ),
+		    inheritance_mode as (
+		        select
+		            c.inheritance_source_type,
+		            c.inheritance_type_code,
+		            c.inheritance_on_pay,
+		            c.inheritance_on_accum,
+		            c.inheritance_type,
+		            case
+		                when c.inheritance_type in ('FULL', 'PAY_ONLY') then true
+		                when c.inheritance_type in ('ACCUM_ONLY', 'EXCLUDED') then false
+		                else null::boolean
+		            end as on_pay,
+		            case
+		                when c.inheritance_type in ('FULL', 'ACCUM_ONLY') then true
+		                when c.inheritance_type in ('PAY_ONLY', 'EXCLUDED') then false
+		                else null::boolean
+		            end as on_accum,
+		            (
+		                c.pay_invalid_value
+		                or (c.inheritance_on_pay is not null
+		                and c.inheritance_on_pay not in (
+		                    'ПредусмотрПериодНакоплИВыплат',
+		                    'ПредусмотрПериодВыплат',
+		                    'НеПредусмотрено'
+		                ))
+		            ) as pay_conflict,
+		            (
+		                c.accum_invalid_value
+		                or (c.inheritance_on_accum is not null
+		                and c.inheritance_on_accum not in (
+		                    'ПредусмотрПериодНакоплИВыплат',
+		                    'ПредусмотрПериодНакопл',
+		                    'НеПредусмотрено'
+		                ))
+		            ) as accum_conflict
+		        from inheritance_classified c
+		    ),
+		    account_phase as (
+		        select
+		            b.last_status_code,
+		            b.last_status_name,
+		            b.last_status_date,
+		            b.previous_status_code,
+		            b.previous_status_name,
+		            case
+		                when coalesce(
+		                    case when b.last_status_code = 'IA0'
+		                         then b.previous_status_code
+		                         else b.last_status_code end,
+		                    ''
+		                ) = 'GA0' then 'ACCUM'::text
+		                when coalesce(
+		                    case when b.last_status_code = 'IA0'
+		                         then b.previous_status_code
+		                         else b.last_status_code end,
+		                    ''
+		                ) = 'HA0' then 'PAY'::text
+		                else 'UNKNOWN'::text
+		            end as account_phase
+		        from base b
+		    ),
+		    inheritance_decision as (
+		        select
+		            im.inheritance_source_type,
+		            im.inheritance_type_code,
+		            im.inheritance_on_pay,
+		            im.inheritance_on_accum,
+		            im.on_pay,
+		            im.on_accum,
+		            im.inheritance_type,
+		            im.pay_conflict,
+		            im.accum_conflict,
+		            dp.death_date,
+		            dp.death_month_start,
+		            dp.death_month_end_exclusive,
+		            ap.account_phase,
+		            ap.last_status_code,
+		            ap.last_status_name,
+		            ap.last_status_date,
+		            ap.previous_status_code,
+		            ap.previous_status_name,
+		            case
+		                when im.inheritance_type = 'FULL'
+		                    then ap.account_phase in ('ACCUM', 'PAY')
+		                when im.inheritance_type = 'ACCUM_ONLY'
+		                    then ap.account_phase = 'ACCUM'
+		                when im.inheritance_type = 'PAY_ONLY'
+		                    then ap.account_phase = 'PAY'
+		                else false
+		            end as use_standard_redemption,
+		            (
+		                im.inheritance_type = 'EXCLUDED'
+		                or (
+		                    im.inheritance_type = 'ACCUM_ONLY'
+		                    and ap.account_phase = 'PAY'
+		                )
+		            ) as requires_arrears_calculation,
+		            case
+		                when im.pay_conflict or im.accum_conflict
+		                    then 'CONFLICTING_INHERITANCE_FLAGS'
+		                when im.inheritance_type in ('EXCLUDED','ACCUM_ONLY')
+		                     and ap.account_phase = 'PAY'
+		                     and dp.death_date is null
+		                    then 'DEATH_DATE_REQUIRED_FOR_SETTLEMENT'
+		                when im.inheritance_type = 'EXCLUDED'
+		                     and dp.death_date is null
+		                    then 'DEATH_DATE_REQUIRED_FOR_SETTLEMENT'
+		                when im.inheritance_source_type = 'CONTRACT'
+		                     and im.inheritance_type = 'UNRESOLVED'
+		                     and im.inheritance_type_code not in (
+		                         'FULL_INHERITANCE', 'FUNDED_INHERITANCE',
+		                         'PAYOUT_INHERITANCE', 'INHERITANCE_EXCLUDED'
+		                     )
+		                    then 'CONTRACT_INHERITANCE_TYPE_UNKNOWN'
+		                when im.inheritance_type = 'UNRESOLVED'
+		                     and im.inheritance_on_pay is null
+		                     and im.inheritance_on_accum is null
+		                    then 'INHERITANCE_SOURCE_VALUE_REQUIRED'
+		                when im.inheritance_type = 'UNRESOLVED'
+		                    then 'INHERITANCE_ATTRIBUTES_INCONSISTENT'
+		                when im.inheritance_type in ('FULL','ACCUM_ONLY','PAY_ONLY')
+		                    and ap.account_phase = 'UNKNOWN'
+		                    and ap.last_status_code = 'IA0'
+		                    then 'CLOSED_ACCOUNT_PREVIOUS_PHASE_UNKNOWN'
+		                when im.inheritance_type in ('FULL','ACCUM_ONLY','PAY_ONLY')
+		                    and ap.account_phase = 'UNKNOWN'
+		                    then 'ACCOUNT_PHASE_UNKNOWN'
+		                else null::text
+		            end as calculation_warning
+		        from inheritance_mode im
+		        cross join account_phase ap
+		        cross join death_period dp
+		    ),
+		    payment_last_status as (
+		        select
+		            h.id,
+		            h.sharer_id,
+		            h.status_id,
+		            h.status_date,
+		            h.status_end_date
+		        from base b
+		        left join lateral (
+		            select
+		                psh.id,
+		                psh.sharer_id,
+		                psh.status_id,
+		                psh.status_date,
+		                psh.status_end_date
+		            from ourpension.payment_statuses_history psh
+		            where psh.sharer_id = b.id
+		              and b.death_date is not null
+		              and psh.status_date < b.death_date + interval '1 day'
+		            order by psh.status_date desc,
+		                     psh.version desc,
+		                     psh.id desc
+		            limit 1
+		        ) h on true
+		    ),
+		    payment_suspension as (
+		        select
+		            pls.status_id,
+		            pls.status_date,
+		            pls.status_end_date,
+		            case
+		                when pls.status_id = 2
+		                 and (
+		                     pls.status_end_date is null
+		                     or pls.status_end_date > b.death_date::timestamp
+		                 )
+		                then pls.status_date::date
+		                else null::date
+		            end as suspended_from
+		        from payment_last_status pls
+		        cross join base b
+		    ),
+		    pension_decision_history as materialized (
+		        select
+		            pc.id as decision_id,
+		            pc.calculation_date::date as calculation_date,
+		            pc.period_end_date::date as period_end_date,
+		            ndpt.short_name::text as payment_type_name,
+		            coalesce(pcs1.value_pension, pcs3.value_pension)::numeric
+		                as value_pension,
+		            coalesce(pcs1.times_in_year, pcs3.times_in_year)::numeric
+		                as times_in_year
+		        from base b
+		        join back_office.pension_calculation pc
+		          on pc.sharer_id = b.id
+		        join ourpension.npo_decision_payment_type ndpt
+		          on ndpt.code = pc.npo_decision_payment_type_code
+		        join back_office.npo_decision_type ndt
+		          on ndt.id = pc.npo_decision_type_id
+		        left join lateral (
+		            select x.value_pension, x.times_in_year
+		            from back_office.pension_calculation_scheme1 x
+		            where x.pension_calculation_id = pc.id
+		            limit 1
+		        ) pcs1 on true
+		        left join lateral (
+		            select x.value_pension, x.times_in_year
+		            from back_office.pension_calculation_scheme3 x
+		            where x.pension_calculation_id = pc.id
+		            limit 1
+		        ) pcs3 on true
+		        where pc.calculation_date < p_calc_date + interval '1 day'
+		          and ndpt.short_name in (
+		              'До исчерпания', 'Срочная', 'Пожизненная'
+		          )
+		          and ndt.code in ('УСТН', 'КОРР')
+		    ),
+		    pension_decision_params as (
+		        select
+		            pd.calculation_date,
+		            pd.period_end_date,
+		            pd.payment_type_name,
+		            pd.value_pension as last_pension_amount,
+		            pd.times_in_year,
+		            pd.decision_id
+		        from base b
+		        left join lateral (
+		            select h.*
+		            from pension_decision_history h
+		            order by h.calculation_date desc, h.decision_id desc
+		            limit 1
+		        ) pd on true
+		    ),
+		    pension_decision_at_suspension as (
+		        select
+		            h.decision_id,
+		            h.calculation_date,
+		            h.value_pension,
+		            h.times_in_year
+		        from payment_suspension ps
+		        left join lateral (
+		            select pd.*
+		            from pension_decision_history pd
+		            where pd.calculation_date <= ps.suspended_from
+		            order by pd.calculation_date desc, pd.decision_id desc
+		            limit 1
+		        ) h on true
+		    ),
+		    pension_frequency as (
+		        select
+		            pd.*,
+		            pas.decision_id as suspension_decision_id,
+		            pas.calculation_date as suspension_decision_date,
+		            pas.value_pension as suspension_pension_amount,
+		            pas.times_in_year as suspension_times_in_year,
+		            case
+		                when pas.times_in_year > 0
+		                 and mod(12::numeric, pas.times_in_year) = 0
+		                    then (12::numeric / pas.times_in_year)::integer
+		                else null::integer
+		            end as payment_interval_months
+		        from pension_decision_params pd
+		        cross join pension_decision_at_suspension pas
+		    ),
+		    pension_arrears_period as (
+		        select
+		            ps.suspended_from,
+		            (dp.death_month_end_exclusive - 1)::date
+		                as death_month_last_day,
+		            pf.period_end_date,
+		            case
+		                when dp.death_date is null then null::date
+		                else least(
+		                    (dp.death_month_end_exclusive - 1)::date,
+		                    coalesce(
+		                        pf.period_end_date,
+		                        (dp.death_month_end_exclusive - 1)::date
+		                    )
+		                )
+		            end as calculation_until
+		        from payment_suspension ps
+		        cross join death_period dp
+		        cross join pension_frequency pf
+		    ),
+		    last_pension_payment as (
+		        select
+		            lp.effective_date::date as last_pension_payment_date,
+		            lp.operation_name as last_pension_operation_name,
+		            lp.mnemonics as last_pension_mnemonics,
+		            lp.signed_amount as last_pension_operation_amount
+		        from payment_suspension ps
+		        left join lateral (
+		            select
+		                ta.effective_date,
+		                ta.operation_name,
+		                ta.mnemonics,
+		                ta.signed_amount
+		            from trans_amounts ta
+		            where ta.s_ts = 's_vypl'
+		              and ta.signed_amount > 0
+		              and ps.suspended_from is not null
+		              and ta.effective_date::date <= ps.suspended_from
+		            order by ta.effective_date desc, ta.transaction_id desc
+		            limit 1
+		        ) lp on true
+		    ),
+		    arrears_due_dates as (
+		        select
+		            due.due_date,
+		            pd.decision_id,
+		            pd.calculation_date as decision_date,
+		            pd.value_pension,
+		            pd.times_in_year as decision_times_in_year,
+		            pd.period_end_date as decision_period_end_date
+		        from pension_arrears_period pap
+		        cross join pension_frequency pf
+		        cross join last_pension_payment lpp
+		        cross join lateral generate_series(
+		            1,
+		            case
+		                when pap.calculation_until is not null
+		                 and lpp.last_pension_payment_date is not null
+		                 and pf.payment_interval_months is not null
+		                 and pap.calculation_until >= lpp.last_pension_payment_date
+		                    then greatest(
+		                        0,
+		                        ceil(
+		                            (pap.calculation_until -
+		                             lpp.last_pension_payment_date)::numeric
+		                            / (28 * pf.payment_interval_months)
+		                        )::integer + 2
+		                    )
+		                else 0
+		            end
+		        ) n(step_no)
+		        cross join lateral (
+		            select (
+		                lpp.last_pension_payment_date
+		                + make_interval(
+		                    months => n.step_no * pf.payment_interval_months
+		                )
+		            )::date as due_date
+		        ) due
+		        left join lateral (
+		            select h.*
+		            from pension_decision_history h
+		            where h.calculation_date <= due.due_date
+		            order by h.calculation_date desc, h.decision_id desc
+		            limit 1
+		        ) pd on true
+		        where pap.suspended_from is not null
+		          and pap.calculation_until >= pap.suspended_from
+		          and due.due_date >= pap.suspended_from
+		          and due.due_date <= pap.calculation_until
+		          and (
+		              pd.period_end_date is null
+		              or due.due_date <= pd.period_end_date
+		          )
+		    ),
+		    arrears_due_months as (
+		        select
+		            count(*)::integer as due_payments,
+		            min(due_date)::date as first_due_payment_date,
+		            max(due_date)::date as last_due_payment_date,
+		            coalesce(sum(value_pension), 0)::numeric
+		                as scheduled_pension_sum,
+		            count(*) filter (
+		                where decision_id is null or value_pension is null
+		            )::integer as missing_decision_due_dates,
+		            count(*) filter (
+		                where decision_times_in_year is distinct from
+		                      (select suspension_times_in_year
+		                       from pension_frequency)
+		            )::integer as changed_periodicity_due_dates,
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    'due_date', due_date,
+		                    'decision_id', decision_id,
+		                    'decision_date', decision_date,
+		                    'value_pension', value_pension,
+		                    'times_in_year', decision_times_in_year
+		                ) order by due_date
+		            ), '[]'::jsonb) as payment_due_details
+		        from arrears_due_dates
+		    ),
+		    refund_aggregates as (
+		        select
+		            coalesce(sum(t.signed_amount) filter (
+		                where t.mnemonics like 'ВЗ Р(ВС)%'
+		            ), 0)::numeric as redemption_refunds,
+		            coalesce(sum(t.signed_amount) filter (
+		                where t.mnemonics like 'ВЗ Р(С)%'
+		                   or t.mnemonics like 'ВЗ Р(П)%'
+		            ), 0)::numeric as pension_refunds_all_time,
+		            count(*) filter (
+		                where t.s_ts = 's_vozvrat'
+		                  and t.mnemonics not like 'ВЗ Р(ВС)%'
+		                  and t.mnemonics not like 'ВЗ Р(С)%'
+		                  and t.mnemonics not like 'ВЗ Р(П)%'
+		            )::integer as unclassified_refund_transactions
+		        from trans_amounts t
+		        where t.s_ts = 's_vozvrat'
+		    ),
+		    pension_arrears as (
+		        select
+		            ps.suspended_from,
+		            ps.status_id as last_payment_status_id,
+		            pf.calculation_date as pension_decision_date,
+		            pf.period_end_date as pension_period_end_date,
+		            pf.payment_type_name,
+		            pf.last_pension_amount,
+		            pf.times_in_year,
+		            pf.suspension_decision_date,
+		            pf.suspension_pension_amount,
+		            pf.suspension_times_in_year,
+		            pf.payment_interval_months,
+		            lpp.last_pension_payment_date,
+		            lpp.last_pension_operation_name,
+		            lpp.last_pension_mnemonics,
+		            adm.first_due_payment_date,
+		            adm.last_due_payment_date,
+		            adm.payment_due_details,
+		            adm.scheduled_pension_sum,
+		            adm.missing_decision_due_dates,
+		            adm.changed_periodicity_due_dates,
+		            pap.death_month_last_day,
+		            pap.calculation_until,
+		            case
+		                when dp.death_date is null then null::integer
+		                when ps.suspended_from is null
+		                  or pap.calculation_until < ps.suspended_from
+		                    then 0::integer
+		                when pf.suspension_pension_amount is null
+		                  or pf.payment_interval_months is null
+		                  or lpp.last_pension_payment_date is null
+		                  or adm.missing_decision_due_dates > 0
+		                  or adm.changed_periodicity_due_dates > 0
+		                    then null::integer
+		                else adm.due_payments
+		            end as due_payments,
+		            ra.pension_refunds_all_time as pension_refunds,
+		            ra.redemption_refunds as redemption_refunds,
+		            ra.unclassified_refund_transactions,
+		            case
+		                when dp.death_date is null then null::numeric
+		                when ps.suspended_from is null
+		                  or pap.calculation_until < ps.suspended_from
+		                    then greatest(0::numeric,
+		                                  coalesce(ra.pension_refunds_all_time, 0))
+		                when pf.suspension_pension_amount is null
+		                  or pf.payment_interval_months is null
+		                  or lpp.last_pension_payment_date is null
+		                  or adm.missing_decision_due_dates > 0
+		                  or adm.changed_periodicity_due_dates > 0
+		                    then null::numeric
+		                else greatest(
+		                    0::numeric,
+		                    adm.scheduled_pension_sum
+		                    + coalesce(ra.pension_refunds_all_time, 0)
+		                )
+		            end as arrears_total
+		        from payment_suspension ps
+		        cross join pension_frequency pf
+		        cross join pension_arrears_period pap
+		        cross join arrears_due_months adm
+		        cross join last_pension_payment lpp
+		        cross join refund_aggregates ra
+		        cross join death_period dp
+		    ),
+		    overpayment_details as (
+		        select
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    'transaction_id', t.transaction_id,
+		                    'operation_id', t.operation_id,
+		                    'operation_name', t.operation_name,
+		                    'mnemonics', t.mnemonics,
+		                    'pereplat_source', t.pereplat_source,
+		                    'mnemonics_account_side', t.pereplat_mnemonics_side,
+		                    'effective_date', t.effective_date,
+		                    'period_date', case when cardinality(pp.period_dates) = 1 then pp.period_dates[1] end,
+		                    'period_dates', coalesce(pp.period_dates, '{}'::date[]),
+		                    'period_source', case when pp.period_dates is null then 'effective_date'
+		                                          else 'accrual_list.period_date' end,
+		                    'period_date_used', case
+		                        when pp.period_dates is null
+		                            then coalesce(r.original_effective_date, t.effective_date)::date
+		                        when cardinality(pp.period_dates) = 1 then pp.period_dates[1]
+		                    end,
+		                    'direction', t.direction,
+		                    'amount', t.trans_amount,
+		                    'signed_amount', t.signed_amount
+		                ) || case when r.transaction_id is not null then jsonb_build_object(
+		                    'payment_return_id', r.payment_return_id,
+		                    'original_operation_id', r.original_operation_id,
+		                    'original_operation_name', r.original_operation_name,
+		                    'original_effective_date', r.original_effective_date
+		                ) else '{}'::jsonb end
+		                order by t.effective_date, t.transaction_id, t.direction
+		            ), '[]'::jsonb) as details,
+		            count(*)::integer as transaction_count,
+		            count(r.transaction_id)::integer as refund_count,
+		            coalesce(sum(t.signed_amount) filter (where r.transaction_id is null), 0) as gross_amount,
+		            coalesce(-sum(t.signed_amount) filter (where r.transaction_id is not null), 0) as refund_amount,
+		            coalesce(sum(t.signed_amount), 0)::numeric as total_pereplat
+		        from trans_amounts t
+		        left join pereplat_refunds r on r.id = t.id and r.transaction_id = t.transaction_id
+		        left join pereplat_periods pp on pp.operation_id = coalesce(r.original_operation_id, t.operation_id)
+		        where t.s_ts = 's_pereplat'
+		    ),
+		    pension_overpayment as (
+		        select
+		            case when idec.death_date is null then null::numeric
+		                 else od.total_pereplat end as s_pereplat,
+		            idec.death_month_end_exclusive as period_from,
+		            p_calc_date as period_until,
+		            od.transaction_count,
+		            (od.transaction_count > 0) as overpayment_found,
+		            od.details as transaction_details,
+		            mix.excluded as excluded_mixed_periods,
+		            od.gross_amount, od.refund_amount, od.refund_count
+		        from inheritance_decision idec
+		        cross join overpayment_details od
+		        cross join pereplat_mixed_periods mix
+		    ),
+		    ost_pre_calc as (
+		        select
+		            id,
+		            s_ts,
+		            mnemonics,
+		            operation_name,
+		            signed_amount as trans_amount
+		        from trans_amounts
+		        where s_ts in ('s_vznos', 's_dd', 's_mgd', 's_vosp')
+		    ),
+		    calc_ost as (
+		        select
+		            case opc.s_ts
+		                when 's_vznos' then opc.trans_amount * cp.k1
+		                when 's_dd' then opc.trans_amount * cp.k2
+		                when 's_mgd' then opc.trans_amount * cp.k3
+		                when 's_vosp' then opc.trans_amount * cp.k2
+		            end as amount_with_k,
+		            opc.s_ts,
+		            opc.mnemonics,
+		            opc.id
+		        from ost_pre_calc opc
+		        cross join coeff_params cp
+		        where not cp.coeff_conflict
+		    ),
+		    calc_ost_by_type as (
+		        select
+		            s_ts,
+		            mnemonics,
+		            sum(amount_with_k) as amount_with_k
+		        from calc_ost
+		        group by s_ts, mnemonics
+		    ),
+		    ost_priority as (
+		        select
+		            o.s_ts,
+		            o.amount_with_k,
+		            o.mnemonics,
+		            row_number() over (
+		                order by
+		                    case o.s_ts
+		                        when 's_dd' then 1
+		                        when 's_vosp' then 2
+		                        when 's_mgd' then 3
+		                        when 's_vznos' then 4
+		                    end,
+		                    o.mnemonics
+		            ) as priority
+		        from calc_ost_by_type o
+		    ),
+		    write_off as (
+		        select
+		            o.priority,
+		            o.s_ts,
+		            o.amount_with_k,
+		            o.mnemonics,
+		            cp.s_vypl_per * cp1.k4 as payment_before,
+		            least(
+		                greatest(o.amount_with_k, 0),
+		                greatest(cp.s_vypl_per * cp1.k4, 0)
+		            ) as written_off,
+		            o.amount_with_k - least(
+		                greatest(o.amount_with_k, 0),
+		                greatest(cp.s_vypl_per * cp1.k4, 0)
+		            ) as amount_after,
+		            greatest(
+		                cp.s_vypl_per * cp1.k4
+		                - least(
+		                    greatest(o.amount_with_k, 0),
+		                    greatest(cp.s_vypl_per * cp1.k4, 0)
+		                ),
+		                0
+		            ) as payment_left
+		        from ost_priority o
+		        cross join calc_params cp
+		        cross join coeff_params cp1
+		        where o.priority = 1
+		
+		        union all
+		
+		        select
+		            o.priority,
+		            o.s_ts,
+		            o.amount_with_k,
+		            o.mnemonics,
+		            w.payment_left as payment_before,
+		            least(
+		                greatest(o.amount_with_k, 0),
+		                greatest(w.payment_left, 0)
+		            ) as written_off,
+		            o.amount_with_k - least(
+		                greatest(o.amount_with_k, 0),
+		                greatest(w.payment_left, 0)
+		            ) as amount_after,
+		            greatest(
+		                w.payment_left
+		                - least(
+		                    greatest(o.amount_with_k, 0),
+		                    greatest(w.payment_left, 0)
+		                ),
+		                0
+		            ) as payment_left
+		        from write_off w
+		        join ost_priority o on o.priority = w.priority + 1
+		    ),
+		    redemption_total as (
+		        select
+		            case
+		                when idec.inheritance_type = 'UNRESOLVED'
+		                  or (idec.inheritance_type in ('FULL', 'ACCUM_ONLY', 'PAY_ONLY')
+		                      and idec.account_phase = 'UNKNOWN')
+		                    then null::numeric
+		                when idec.use_standard_redemption then v.s_vykup_full
+		                when idec.inheritance_type = 'EXCLUDED'
+		                    then par.arrears_total + coalesce(ra.redemption_refunds, 0)
+		                when idec.requires_arrears_calculation then par.arrears_total
+		                else 0::numeric
+		            end as total_before_limit,
+		            v.s_vykup_full as s_vykup_before_inheritance_gate
+		        from calc_params cp
+		        cross join coeff_params cp1
+		        cross join inheritance_decision idec
+		        cross join pension_arrears par
+		        cross join refund_aggregates ra
+		        cross join lateral (
+		            select
+		                case
+		                    when cp1.coeff_conflict then null::numeric
+		                    else greatest(
+		                        0,
+		                        cp1.k1 * coalesce(cp.s_vznos, 0)
+		                        + cp1.k2 * (coalesce(cp.s_dd, 0) + coalesce(cp.s_vosp, 0))
+		                        + cp1.k3 * coalesce(cp.s_mgd, 0)
+		                        - cp1.k4 * cp.s_vypl_per
+		                    ) * cp1.kf
+		                    + coalesce(ra.redemption_refunds, 0)
+		                end as s_vykup_full
+		        ) v
+		    ),
+		    allocation_base as (
+		        select rt.*, bl.*, ds.*,
+		               ss.application_id, cur.decision_id as current_decision_id,
+		               case when ss.d is null then 1::numeric else ss.num end as current_num,
+		               case when ss.d is null then 1::numeric else ss.den end as current_den,
+		               r.num_left, r.den_left,
+		               case when rt.total_before_limit is not null and bl.full_limit is not null
+		                    then least(greatest(round(rt.total_before_limit, 2), 0), bl.full_limit)
+		               end as full_amount
+		        from redemption_total rt
+		        cross join balance_limit bl
+		        cross join decision_summary ds
+		        cross join successors_share ss
+		        left join share_remainder r on r.seq = ds.decision_count
+		        left join current_decision cur on true
+		    ),
+		    allocation_check as (
+		        select a.*,
+		               a.full_amount - a.previous_amount as remaining_amount,
+		               a.current_num * a.den_left as ratio_num,
+		               a.current_den * a.num_left as ratio_den,
+		               case
+		                   when a.total_before_limit is null then 'REDEMPTION_TOTAL_UNAVAILABLE'
+		                   when a.actual_balance is null then 'ACCOUNT_BALANCE_MISSING'
+		                   when a.invalid_amounts > 0 then 'PREVIOUS_AMOUNT_INVALID'
+		                   when a.invalid_shares > 0 then 'PREVIOUS_SHARE_INVALID'
+		                   when a.current_num <= 0 or a.current_den <= 0 or a.current_num > a.current_den
+		                       then 'CURRENT_SHARE_INVALID'
+		                   when a.previous_amount > a.full_amount then 'PREVIOUS_AMOUNT_EXCEEDS_TOTAL'
+		                   when a.num_left <= 0 then 'NO_REMAINING_SHARE'
+		                   when a.current_num * a.den_left > a.current_den * a.num_left
+		                       then 'CURRENT_SHARE_EXCEEDS_REMAINDER'
+		               end as input_error
+		        from allocation_base a
+		    ),
+		    allocation_amount as (
+		        select a.*,
+		               case
+		                   when a.input_error is not null then null::numeric
+		                   when a.ratio_num = a.ratio_den then a.remaining_amount
+		                   else div(200 * a.remaining_amount * a.ratio_num + a.ratio_den,
+		                            2 * a.ratio_den) * 0.01
+		               end as calculated_amount
+		        from allocation_check a
+		    ),
+		    calc_vykup as (
+		        select a.*, e.allocation_error,
+		               case when e.allocation_error is null then round(a.calculated_amount, 2) end as s_vykup,
+		               case when idec.use_standard_redemption then a.full_amount end as s_vykup_without_share
+		        from allocation_amount a
+		        cross join inheritance_decision idec
+		        cross join lateral (
+		            select case when a.input_error is not null then a.input_error
+		                        when greatest(a.equal_max, a.calculated_amount)
+		                           - least(a.equal_min, a.calculated_amount) > 0.01
+		                            then 'EQUAL_SHARE_DIFFERENCE_EXCEEDS_KOPECK'
+		                   end as allocation_error
+		        ) e
+		    ),
+		    sr_npo_prepare as (
+		        select
+		            greatest(
+		                0,
+		                cp.s_vznos + cp.s_dd + cp.s_mgd + cp.s_vosp
+		                - cp.s_vypl - cp.s_perevod
+		                + coalesce(ra.redemption_refunds, 0)
+		            )::numeric as raw_balance
+		        from calc_params cp
+		        cross join refund_aggregates ra
+		    ),
+		    sr_npo as (
+		        select
+		            case
+		                when idec.use_standard_redemption and cv.allocation_error is null
+		                    then case when cv.decision_count = 0
+		                              then cv.full_limit - cv.full_amount else 0::numeric end
+		                else null::numeric
+		            end as s_sr,
+		            sr.raw_balance,
+		            cv.s_vykup_without_share
+		        from sr_npo_prepare sr
+		        cross join calc_vykup cv
+		        cross join inheritance_decision idec
+		    ),
+		    write_off_running as (
+		        select w.*,
+		               sum(w.amount_after) over (order by w.priority) as running_after,
+		               sum(w.amount_after) over () as total_after,
+		               case
+		                   when idec.use_standard_redemption and cv.total_before_limit > 0
+		                       then cv.s_vykup - round(cv.s_vykup * ra.redemption_refunds
+		                                             / cv.total_before_limit, 2)
+		                   else 0::numeric
+		               end as target_amount
+		        from write_off w
+		        cross join calc_vykup cv
+		        cross join inheritance_decision idec
+		        cross join refund_aggregates ra
+		    ),
+		    write_off_allocated as (
+		        select w.*,
+		               case when w.total_after > 0 then
+		                        round(w.target_amount * w.running_after / w.total_after, 2)
+		                      - round(w.target_amount * (w.running_after - w.amount_after) / w.total_after, 2)
+		                    else 0::numeric
+		               end as amount_after_kf_d
+		        from write_off_running w
+		    ),
+		    write_off_json as (
+		        select
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    's_ts', w.s_ts,
+		                    'mnemonics', w.mnemonics,
+		                    'amount_before', w.amount_with_k,
+		                    'payment_before', w.payment_before,
+		                    'written_off', w.written_off,
+		                    'amount_after_kf_d', coalesce(w.amount_after_kf_d, 0),
+		                    'amount_after', w.amount_after,
+		                    'payment_left', w.payment_left
+		                ) order by w.priority
+		            ), '[]'::jsonb) as write_off_json,
+		            coalesce(sum(w.amount_after_kf_d), 0) as allocated_total
+		        from write_off_allocated w
+		    ),
+		    mapping_diagnostics as (
+		        select
+		            coalesce(
+		                jsonb_agg(
+		                    jsonb_build_object(
+		                        'direction', direction,
+		                        'operation_name', operation_name,
+		                        'mnemonics', mnemonics,
+		                        'mapped_types', mapped_types
+		                    )
+		                ),
+		                '[]'::jsonb
+		            ) as ambiguous_mapping
+		        from (
+		            select
+		                m.direction,
+		                m.operation_name,
+		                m.mnemonics,
+		                array_agg(distinct m.s_ts order by m.s_ts) as mapped_types
+		            from trans_mapped m
+		            group by m.direction, m.operation_name, m.mnemonics
+		            having count(distinct m.s_ts) > 1
+		        ) x
+		    ),
+		    mapping_special_overlap as (
+		        select
+		            coalesce(jsonb_agg(
+		                jsonb_build_object(
+		                    'direction', d.direction,
+		                    'mnemonics', d.mnemonics,
+		                    'mapped_types', d.mapped_types
+		                ) order by d.direction, d.mnemonics
+		            ), '[]'::jsonb) as details
+		        from (
+		            select
+		                direction,
+		                mnemonics,
+		                array_agg(distinct s_ts order by s_ts) as mapped_types
+		            from settings
+		            where s_ts in ('s_vozvrat', 's_pereplat')
+		              and mnemonics is not null
+		            group by direction, mnemonics
+		            having count(distinct s_ts) > 1
+		        ) d
+		    ),
+		    reserve_exclusion_diagnostics as (
+		        select
+		            jsonb_build_object(
+		                'last_status_code', b.last_status_code,
+		                'last_status_date', b.last_status_date,
+		                'last_operation_before_close', loc.operation_name,
+		                'last_operation_id', loc.operation_id,
+		                'excluded_transactions', count(t.transaction_id),
+		                'excluded_amount', coalesce(sum(t.trans_amount), 0)
+		            ) as details
+		        from base b
+		        left join last_operation_before_close loc on true
+		        left join trans_checked t on t.excluded_final_reserve
+		        group by
+		            b.last_status_code, b.last_status_date,
+		            loc.operation_name, loc.operation_id
+		    )
+		    select
+		        cv.s_vykup::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_vznos, v_service_type) r
+		        ), 0)::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_dd, v_service_type) r
+		        ), 0)::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_mgd, v_service_type) r
+		        ), 0)::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_vosp, v_service_type) r
+		        ), 0)::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_vypl, v_service_type) r
+		        ), 0)::numeric,
+		        coalesce((
+		            select r.pension
+		            from actuary.round_calc_res(v_round_type, cp.s_perevod, v_service_type) r
+		        ), 0)::numeric,
+		        null::numeric as s_finrez,
+		        cp1.k1::numeric,
+		        cp1.k2::numeric,
+		        cp1.k3::numeric,
+		        cp1.k4::numeric,
+		        cp1.kf::numeric,
+		        cp.d::numeric,
+		        jsonb_build_object(
+		            'credit_included',
+		            coalesce(tij.credit_included_json, '[]'::jsonb),
+		            'credit_not_included',
+		            coalesce(nij.credit_not_included_json, '[]'::jsonb),
+		            'debit_included',
+		            coalesce(tij.debit_included_json, '[]'::jsonb),
+		            'debit_not_included',
+		            coalesce(nij.debit_not_included_json, '[]'::jsonb),
+		            'write_off',
+		            woj.write_off_json,
+		            'successor_allocation',
+		            jsonb_build_object(
+		                'application_id', cv.application_id,
+		                'current_decision_id', cv.current_decision_id,
+		                'actual_balance', cv.actual_balance,
+		                'balance_rows', cv.row_count,
+		                'completed_amount', cv.completed_amount,
+		                'completed_in_payments', cp.mapped_completed_amount,
+		                'full_limit', cv.full_limit,
+		                'total_before_limit', cv.total_before_limit,
+		                'limit_applied', round(cv.total_before_limit, 2) > cv.full_limit,
+		                'full_amount', cv.full_amount,
+		                'previous_count', cv.decision_count,
+		                'previous_decisions', cv.previous_details,
+		                'previous_amount', cv.previous_amount,
+		                'remaining_amount', cv.remaining_amount,
+		                'remaining_share_numerator', cv.num_left,
+		                'remaining_share_denominator', cv.den_left,
+		                'current_share_numerator', cv.current_num,
+		                'current_share_denominator', cv.current_den,
+		                'last_share', cv.ratio_num = cv.ratio_den and cv.allocation_error is null,
+		                'amount', cv.s_vykup,
+		                'write_off_amount', woj.allocated_total,
+		                'amount_outside_write_off', cv.s_vykup - woj.allocated_total,
+		                'remaining_after', cv.remaining_amount - cv.s_vykup,
+		                'error', cv.allocation_error
+		            ),
+		            's_sr',
+		            jsonb_build_object(
+		                'amount', sr.s_sr,
+		                'raw_balance', coalesce(sr.raw_balance, 0),
+		                's_vykup_without_share', coalesce(sr.s_vykup_without_share, 0),
+		                'share_applied', false,
+		                'calculation_performed', idec.use_standard_redemption
+		                    and cv.allocation_error is null and cv.decision_count = 0
+		            ),
+		            'inheritance',
+		            jsonb_build_object(
+		                'inheritance_on_pay', idec.inheritance_on_pay,
+		                'inheritance_on_accum', idec.inheritance_on_accum,
+		                'inheritance_source_type', idec.inheritance_source_type,
+		                'inheritance_source_actual', case
+		                    when cp1.use_coeff_inheritance then 'GET_REDEMPTION_COEFF'
+		                    else cp1.inheritance_fallback_source
+		                end,
+		                'inheritance_fallback_source', cp1.inheritance_fallback_source,
+		                'inheritance_type_code', idec.inheritance_type_code,
+		                'on_pay', idec.on_pay,
+		                'on_accum', idec.on_accum,
+		                'inheritance_type', idec.inheritance_type,
+		                'account_phase', idec.account_phase,
+		                'last_status_code', idec.last_status_code,
+		                'last_status_name', idec.last_status_name,
+		                'previous_status_code', idec.previous_status_code,
+		                'previous_status_name', idec.previous_status_name,
+		                'use_standard_redemption', idec.use_standard_redemption,
+		                'standard_blocked_by_inheritance_phase',
+		                    (idec.inheritance_type = 'ACCUM_ONLY'
+		                     and idec.account_phase = 'PAY')
+		                    or (idec.inheritance_type = 'PAY_ONLY'
+		                        and idec.account_phase = 'ACCUM'),
+		                'closed_account_phase_from_previous_status',
+		                    (idec.last_status_code = 'IA0'),
+		                'closed_account_eligibility_checked_in_this_function',
+		                    case when idec.last_status_code = 'IA0'
+		                         then false else null::boolean end,
+		                'inheritance_classification_valid',
+		                    idec.inheritance_type <> 'UNRESOLVED',
+		                'calculation_warning', idec.calculation_warning,
+		                'requires_arrears_calculation',
+		                    idec.requires_arrears_calculation,
+		                'death_date', idec.death_date,
+		                'death_month_start', idec.death_month_start,
+		                'death_month_end_exclusive', idec.death_month_end_exclusive,
+		                'pay_conflict', idec.pay_conflict,
+		                'accum_conflict', idec.accum_conflict,
+		                's_vykup_before_inheritance_gate',
+		                    cv.s_vykup_before_inheritance_gate
+		            ),
+		            'pension_arrears',
+		            jsonb_build_object(
+		                'calculation_required', idec.requires_arrears_calculation,
+		                'suspended_from', par.suspended_from,
+		                'last_payment_status_id', par.last_payment_status_id,
+		                'pension_decision_date', par.pension_decision_date,
+		                'pension_period_end_date', par.pension_period_end_date,
+		                'payment_type_name', par.payment_type_name,
+		                'last_pension_amount', par.last_pension_amount,
+		                'suspension_decision_date', par.suspension_decision_date,
+		                'suspension_pension_amount', par.suspension_pension_amount,
+		                'suspension_times_in_year', par.suspension_times_in_year,
+		                'times_in_year', par.times_in_year,
+		                'payment_interval_months', par.payment_interval_months,
+		                'death_month_last_day', par.death_month_last_day,
+		                'calculation_until', par.calculation_until,
+		                'due_payments', par.due_payments,
+		                'scheduled_pension_sum', par.scheduled_pension_sum,
+		                'payment_due_details', par.payment_due_details,
+		                'missing_decision_due_dates', par.missing_decision_due_dates,
+		                'changed_periodicity_due_dates', par.changed_periodicity_due_dates,
+		                'last_pension_payment_date', par.last_pension_payment_date,
+		                'last_pension_operation_name', par.last_pension_operation_name,
+		                'last_pension_mnemonics', par.last_pension_mnemonics,
+		                'first_due_payment_date', par.first_due_payment_date,
+		                'last_due_payment_date', par.last_due_payment_date,
+		                'pension_refunds_all_time', par.pension_refunds,
+		                'redemption_refunds', par.redemption_refunds,
+		                'unclassified_refund_transactions',
+		                    par.unclassified_refund_transactions,
+		                'arrears_before_share', par.arrears_total,
+		                'excluded_total_before_share',
+		                    case
+		                        when idec.inheritance_type = 'EXCLUDED'
+		                            then par.arrears_total + coalesce(par.redemption_refunds, 0)
+		                        else null::numeric
+		                    end,
+		                'excluded_calculation_components',
+		                    case
+		                        when idec.inheritance_type = 'EXCLUDED'
+		                            then 'pension_due_during_suspension + pension_refunds_all_time + redemption_refunds_all_time'
+		                        else null::text
+		                    end,
+		                'arrears_included_in_result',
+		                    idec.requires_arrears_calculation,
+		                'refund_period_source',
+		                    'all mapped refunds up to p_calc_date; obligation month not available',
+		                'payment_schedule_anchor_source',
+		                    'last actual s_vypl before or on suspended_from',
+		                'pension_amount_source',
+		                    'latest pension_calculation USTN/KORR on each due_date',
+		                'error', case
+		                    when idec.requires_arrears_calculation
+		                     and par.arrears_total is null
+		                        then case
+		                            when par.changed_periodicity_due_dates > 0
+		                                then 'PENSION_PERIODICITY_CHANGED_DURING_SUSPENSION'
+		                            when par.missing_decision_due_dates > 0
+		                                then 'PENSION_DECISION_MISSING_FOR_DUE_DATE'
+		                            else 'ARREARS_INPUTS_INCOMPLETE'
+		                        end
+		                    else null::text
+		                end
+		            ),
+		            's_pereplat',
+		            pov.s_pereplat,
+		            'pension_overpayment',
+		            jsonb_build_object(
+		                's_pereplat', pov.s_pereplat,
+		                'amount', pov.s_pereplat,
+		                'overpayment_found', pov.overpayment_found,
+		                'transaction_count', pov.transaction_count,
+		                'period_from', pov.period_from,
+		                'period_until', pov.period_until,
+		                'transactions', pov.transaction_details,
+		                'excluded_mixed_periods', pov.excluded_mixed_periods,
+		                'gross_amount', pov.gross_amount,
+		                'refund_amount', pov.refund_amount,
+		                'refund_count', pov.refund_count,
+		                'refund_rule', 'Subtract returns linked to PAYMENT_PENSION included in this period',
+		                'mapping_source',
+		                    'settings_for_redemption_calculation: NPO / FULL / s_pereplat',
+		                'period_rule',
+		                    'coalesce(accrual_list.period_date, effective_date) between first day of month after death and p_calc_date, posted through p_calc_date',
+		                'sign_rule',
+		                    'debit + / credit -',
+		                'included_in_s_vykup', false,
+		                'included_in_s_sr', false
+		            ),
+		            'mapping_diagnostics',
+		            md.ambiguous_mapping,
+		            'refund_overpayment_mapping_overlap',
+		            mso.details,
+		            'reserve_exclusion',
+		            red.details,
+		            'exception',
+		            jsonb_build_object(
+		                'error', cp1.details_json,
+		                'redemption_coeff', jsonb_build_object(
+		                    'source_row_count', cp1.source_row_count,
+		                    'source_rows', cp1.source_rows,
+		                    'conflicting_coefficients', cp1.conflicting_coefficients,
+		                    'error', case when cp1.coeff_conflict
+		                        then 'REDEMPTION_COEFF_CONFLICT'
+		                        else null::text
+		                    end
+		                ),
+		                'allocation_error', cv.allocation_error,
+		                'share_not_found', cp.share_not_found,
+		                'share_error',
+		                case
+		                    when cp.share_not_found then jsonb_build_object(
+		                        'code', 'SHARE_NOT_FOUND',
+		                        'message', 'Доля правопреемника не найдена',
+		                        'original_d', cp.original_d,
+		                        'applied_d', cp.d
+		                    )
+		                    else null::jsonb
+		                end,
+		                'inheritance_warning', idec.calculation_warning,
+		                'arrears_input_missing',
+		                    idec.requires_arrears_calculation and par.arrears_total is null
+		            )
+		        )::jsonb as details_json
+		    from calc_params cp
+		    cross join coeff_params cp1
+		    cross join calc_vykup cv
+		    cross join write_off_json woj
+		    cross join sr_npo sr
+		    cross join mapping_diagnostics md
+		    cross join mapping_special_overlap mso
+		    cross join reserve_exclusion_diagnostics red
+		    cross join inheritance_decision idec
+		    cross join pension_arrears par
+		    cross join pension_overpayment pov
+		    left join trans_included_json tij on true
+		    left join trans_not_included_json nij on true;
+		   
+		end if;
+		
+		--Выплата сберегательных взносов.
+		if p_calc_type = 'PAYMENT' and v_service_type = 'PDS' then
+			return query
+				with base as (
+					select
+						s.id,
+						s.contract_id,
+						case
+							when c.individual_id = s.individual_id
+							then 'Вкладчик'
+							when appl.individual_id = c.individual_id
+								and appl.individual_id != s.individual_id 
+							then 'Вкладчик'
+							when appl.individual_id = s.individual_id 
+							then 'Участник'
+							else 'Вкладчик'
+						end as who
+					from ourpension.sharer s
+					join ourpension.contract c on c.id = s.contract_id
+					left join lateral (
+						select distinct on (atc.sharer_id)
+							atc.sharer_id,
+							atc.individual_id
+						from ourpension.application_termination_contract atc
+						where atc.sharer_id = s.id
+							and atc."date" <= p_calc_date
+						order by atc.sharer_id, atc."date" desc, atc."version" desc
+					) appl on true
+					where s.id = p_sharer_id
+				),
+				trans_raw_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in ( 
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'PAYMENT'
+				                and sc.direction = 'credit'
+				        )
+						and at2.mnemonics in (
+							select distinct sc.mnemonics 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.mnemonics is not null
+				                and sc.calculation_type = 'PAYMENT'
+				                and sc.direction = 'credit'
+				        )
+					group by s.id, ot.code, at2.mnemonics
+				),
+				trans_raw_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in (
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'PAYMENT'
+				                and sc.direction = 'debit'
+						)
+					group by s.id, ot.code, at2.mnemonics
+				),
+				trans_calc_credit as (	
+					select
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+						) as s_vznos,
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_finrez'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_finrez'
+										)
+						) as s_finrez,
+						sum(trc.trans_amount)
+							filter(where trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vosp'
+										)
+						) as s_vosp,
+						sum(-trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vypl'
+										)
+						) as s_vypl,
+						trc.id,
+						jsonb_agg(
+		                    jsonb_build_object(
+		                        'mnemonics', trc.mnemonics,
+		                        'amount', trc.trans_amount,
+		                        's_ts',
+		                        case
+		                            when trc.operation_name in (
+		                                select distinct sc.operation_type_code
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.operation_type_code is not null
+		                                    and sc.calculation_type = 'PAYMENT'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vznos'
+		                            )
+		                            and trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'PAYMENT'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vznos'
+		                            ) then 's_vznos'
+		
+		                            when trc.operation_name in (
+		                                select distinct sc.operation_type_code
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.operation_type_code is not null
+		                                    and sc.calculation_type = 'PAYMENT'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_finrez'
+		                            )
+		                            and trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'PAYMENT'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_finrez'
+		                            ) then 's_finrez'
+		
+		                            when trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'PAYMENT'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vosp'
+		                            ) then 's_vosp'
+		                        end
+		                    )
+		                    order by trc.mnemonics
+		                ) as credit_included_json
+					from trans_raw_credit trc
+					where trc.operation_name not in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 'onetime_or_add'
+						)
+						and trc.mnemonics not in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 'onetime_or_add'
+						)
+					group by trc.id
+				),
+				coeff_prepare as (
+					select
+						bool_or(
+							trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 'onetime_or_add'
+										)
+						) as is_onetime_or_add_contribution,
+						trc.id
+					from trans_raw_credit trc
+					group by trc.id
+				),
+				trans_calc_debit as (	
+					select
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vznos'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vznos'
+										)
+						) as s_vznos,
+						sum(-trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_finrez'
+										)
+										and trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_finrez'
+										)
+						) as s_finrez,
+						sum(-trd.trans_amount)
+							filter(where trd.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vosp'
+										)
+						) as s_vosp,
+						sum(trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'PAYMENT'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vypl'
+										)
+						) as s_vypl,
+						trd.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', trd.operation_name,
+								'amount', trd.trans_amount
+							)
+							order by trd.operation_name
+						) as debit_included_json
+					from trans_raw_debit trd
+					group by trd.id
+				),
+				not_included_trans_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and ot.code not in (select operation_name from trans_raw_credit)
+						and at2.mnemonics not in (select mnemonics from trans_raw_credit)
+					group by s.id, ot.code, at2.mnemonics
+				),
+				not_included_trans_credit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'mnemonics', nit.mnemonics,
+								'amount', nit.trans_amount
+							)
+							order by
+								nit.mnemonics
+						) as credit_not_included_json
+					from not_included_trans_credit nit
+					group by nit.id
+				),
+				not_included_trans_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and not exists (
+							select 1
+							from trans_raw_debit trd
+							where trd.operation_name = ot.code
+						)
+					group by s.id, ot.code
+				),
+				not_included_trans_debit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', nit.operation_name,
+								'amount', nit.trans_amount
+							)
+							order by nit.operation_name
+						) as debit_not_included_json
+					from not_included_trans_debit nit
+					group by nit.id
+				),
+				calc_params as (
+					select
+						coalesce(tcc.s_vznos, 0) + coalesce(tcd.s_vznos, 0)as s_vznos,
+						coalesce(tcc.s_finrez, 0) + coalesce(tcd.s_finrez, 0)as s_finrez,
+						coalesce(tcc.s_vosp, 0) + coalesce(tcd.s_vosp, 0) as s_vosp,
+						coalesce(tcc.s_vypl, 0) + coalesce(tcd.s_vypl, 0) as s_vypl
+					from base b
+					left join trans_calc_credit tcc on tcc.id = b.id
+					left join trans_calc_debit tcd on tcd.id = b.id
+				),
+				coeff_params as (
+					select
+						coalesce(t.k1, 1)::numeric as k1,
+						coalesce(t.k2, 1)::numeric as k2,
+						case
+							when t.sharer_id is null
+                    		then jsonb_build_object('code', 'REDEMPTION_COEFF_NOT_FOUND')
+                    		else t.details_json 
+                    	end as details_json
+					from base b
+					left join coeff_prepare tcc on tcc.id = b.id
+					left join lateral (
+						select
+							grc.sharer_id,
+							grc.k1,
+							grc.k2,
+							grc.details_json
+						from actuary.get_redemption_coeff(
+							b.id, '{}'::integer[], 'PDS', p_calc_date, b.who, 
+							tcc.is_onetime_or_add_contribution, null
+						) grc
+						where grc.sharer_id = b.id
+					) t on true
+				),
+				credit_json_calc as (
+		            select
+		                coalesce(
+		                    (
+		                        select jsonb_agg(
+		                            jsonb_set(
+		                                j.elem,
+		                                '{amount}',
+		                                to_jsonb(
+		                                    (j.elem->>'amount')::numeric *
+		                                    case j.elem->>'s_ts'
+		                                        when 's_vznos' then cp.k1
+		                                        when 's_finrez' then cp.k2
+		                                        when 's_vosp' then cp.k2
+		                                        else 1
+		                                    end
+		                                )
+		                            )
+		                            order by j.ord
+		                        )
+		                        from jsonb_array_elements(
+		                            coalesce(tcc.credit_included_json, '[]'::jsonb)
+		                        ) with ordinality as j(elem, ord)
+		                    ),
+		                    '[]'::jsonb
+		                ) as credit_included_json
+		            from base b
+		            left join trans_calc_credit tcc on tcc.id = b.id
+		            cross join coeff_params cp
+		        ),
+				calc_vykup as (
+					select
+						greatest(0,
+							cp1.k1 * coalesce(cp.s_vznos, 0) +
+							cp1.k2 * (coalesce(cp.s_finrez, 0) + coalesce(cp.s_vosp, 0)) -
+							coalesce(cp.s_vypl, 0)
+						) as s_vykup
+					from calc_params cp
+					cross join coeff_params cp1
+				),
+				sr_balance as (
+				    select
+				        a.owner_sharer_id as id,
+				        sum(b.total_credit - b.total_debit) filter (
+				            where at2.mnemonics = 'ПДС СВ'
+				        ) as balance_sv,
+				        sum(b.total_credit - b.total_debit) filter (
+				            where at2.mnemonics = 'ПДС ГВ СБ'
+				        ) as balance_gv_sb,
+				        sum(b.total_credit - b.total_debit) filter (
+				            where at2.mnemonics = 'ПДС СВ ИД'
+				        ) as balance_sv_id
+				    from back_office.balance b
+				    join back_office.account a on a.id = b.account_id
+				    join back_office.account_type at2 on at2.id = a.account_type_id
+				    where a.owner_sharer_id = p_sharer_id
+					    and b.start_date <= p_calc_date
+					    and b.end_date >= p_calc_date
+					    and at2.mnemonics in (
+						    'ПДС СВ',
+						    'ПДС ГВ СБ',
+						    'ПДС СВ ИД'
+					    )
+				    group by a.owner_sharer_id
+				),
+				sr_calc as (
+				    select
+				        coalesce(sb.balance_sv, 0)::numeric as balance_sv,
+				        coalesce(sb.balance_gv_sb, 0)::numeric as balance_gv_sb,
+				        coalesce(sb.balance_sv_id, 0)::numeric as balance_sv_id,
+				        (
+				            coalesce(sb.balance_sv, 0)
+				            + coalesce(sb.balance_gv_sb, 0)
+				            + coalesce(sb.balance_sv_id, 0)
+				        )::numeric as balance_total,
+				        greatest(
+				            0,
+				            coalesce(sb.balance_sv, 0)
+				            + coalesce(sb.balance_gv_sb, 0)
+				            + coalesce(sb.balance_sv_id, 0)
+				            - coalesce(cv.s_vykup, 0)
+				        )::numeric as s_sr
+				    from base b
+				    left join sr_balance sb on sb.id = b.id
+				    cross join calc_vykup cv
+				)
+				select
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cv.s_vykup, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vznos, v_service_type) r
+						)
+					, 0)::numeric,
+					null::numeric as s_dd,
+					null::numeric as s_mgd,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vosp, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vypl, v_service_type) r
+						)
+					, 0)::numeric,
+					null::numeric as s_perevod,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_finrez, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce(cp1.k1, 0)::numeric,
+					coalesce(cp1.k2, 0)::numeric,
+					null::numeric,
+					null::numeric,
+					null::numeric,
+					null::numeric as d,
+					jsonb_build_object(
+		                'credit_included',
+		                coalesce(cjc.credit_included_json, '[]'::jsonb),
+		
+		                'credit_not_included',
+		                coalesce(nitcj.credit_not_included_json, '[]'::jsonb),
+		
+		                'debit_included',
+		                coalesce(tcd.debit_included_json, '[]'::jsonb),
+		
+		                'debit_not_included',
+		                coalesce(nitdj.debit_not_included_json, '[]'::jsonb),
+		
+		                's_sr',
+		                jsonb_build_object(
+		                    'amount', sr.s_sr,
+		                    'balance_total', sr.balance_total,
+		                    'balance_sv', sr.balance_sv,
+		                    'balance_gv_sb', sr.balance_gv_sb,
+		                    'balance_sv_id', sr.balance_sv_id,
+		                    's_vykup', cv.s_vykup
+		                ),
+		
+		                'exception',
+		                jsonb_build_object(
+		                    'error', cp1.details_json
+		                )
+		            )::jsonb as details_json
+				from calc_params cp
+				cross join coeff_params cp1
+		        cross join calc_vykup cv
+		        cross join sr_calc sr
+		        cross join credit_json_calc cjc
+		        left join trans_calc_debit tcd on true
+		        left join not_included_trans_credit_json nitcj on true
+		        left join not_included_trans_debit_json nitdj on true;
+		
+		end if;
+	
+		--Перевод в другой НПФ для договора ДС
+	
+		if p_calc_type = 'TRANSFER' and v_service_type = 'PDS' then
+			return query
+				with base as (
+					select
+						s.id,
+						s.contract_id,
+						case
+							when c.individual_id = s.individual_id
+							then 'Вкладчик'
+							when appl.individual_id = c.individual_id
+								and appl.individual_id != s.individual_id 
+							then 'Вкладчик'
+							when appl.individual_id = s.individual_id 
+							then 'Участник'
+							else 'Вкладчик'
+						end as who
+					from ourpension.sharer s
+					join ourpension.contract c on c.id = s.contract_id
+					left join lateral (
+						select distinct on (atc.sharer_id)
+							atc.sharer_id,
+							atc.individual_id
+						from ourpension.application_termination_contract atc
+						where atc.sharer_id = s.id
+							and atc."date" <= p_calc_date
+						order by atc.sharer_id, atc."date" desc, atc."version" desc
+					) appl on true
+					where s.id = p_sharer_id
+				),
+				trans_raw_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in ( 
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'TRANSFER'
+				                and sc.direction = 'credit'
+				        )
+						and at2.mnemonics in (
+							select distinct sc.mnemonics 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.mnemonics is not null
+				                and sc.calculation_type = 'TRANSFER'
+				                and sc.direction = 'credit'
+				        )
+					group by s.id, ot.code, at2.mnemonics
+				),
+				trans_raw_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date <= p_calc_date
+						and ot.code in  (
+							select distinct sc.operation_type_code 
+			                from actuary.settings_for_redemption_calculation sc
+			                where sc."service_type" = 'PDS' 
+				                and sc.operation_type_code is not null
+				                and sc.calculation_type = 'TRANSFER'
+				                and sc.direction = 'debit'
+						)
+					group by s.id, ot.code
+				),
+				trans_calc_credit as (	
+					select
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in(
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vznos'
+										)
+						) as s_vznos,
+						sum(trc.trans_amount)
+							filter(where trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_finrez'
+										)
+										and trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_finrez'
+										)
+						) as s_finrez,
+						sum(trc.trans_amount)
+							filter(where trc.mnemonics in (
+											select distinct sc.mnemonics 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.mnemonics is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 's_vosp'
+										)
+						) as s_vosp,
+						trc.id,
+						jsonb_agg(
+		                    jsonb_build_object(
+		                        'mnemonics', trc.mnemonics,
+		                        'amount', trc.trans_amount,
+		                        's_ts',
+		                        case
+		                            when trc.operation_name in (
+		                                select distinct sc.operation_type_code
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.operation_type_code is not null
+		                                    and sc.calculation_type = 'TRANSFER'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vznos'
+		                            )
+		                            and trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'TRANSFER'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vznos'
+		                            ) then 's_vznos'
+		
+		                            when trc.operation_name in (
+		                                select distinct sc.operation_type_code
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.operation_type_code is not null
+		                                    and sc.calculation_type = 'TRANSFER'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_finrez'
+		                            )
+		                            and trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'TRANSFER'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_finrez'
+		                            ) then 's_finrez'
+		
+		                            when trc.mnemonics in (
+		                                select distinct sc.mnemonics
+		                                from actuary.settings_for_redemption_calculation sc
+		                                where sc.service_type = 'PDS'
+		                                    and sc.mnemonics is not null
+		                                    and sc.calculation_type = 'TRANSFER'
+		                                    and sc.direction = 'credit'
+		                                    and sc.s_ts = 's_vosp'
+		                            ) then 's_vosp'
+		                        end
+		                    )
+		                    order by trc.mnemonics
+		                ) as credit_included_json
+					from trans_raw_credit trc
+					group by trc.id
+				),
+				/*coeff_prepare as (
+					select
+						bool_or(
+							trc.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'credit'
+								                and sc.s_ts = 'onetime_or_add'
+										)
+						) as is_onetime_or_add_contribution,
+						trc.id
+					from trans_raw_credit trc
+					group by trc.id
+				),*/
+				trans_calc_debit as (	
+					select
+						sum(trd.trans_amount)
+							filter(where trd.operation_name in (
+											select distinct sc.operation_type_code 
+							                from actuary.settings_for_redemption_calculation sc
+							                where sc."service_type" = 'PDS' 
+								                and sc.operation_type_code is not null
+								                and sc.calculation_type = 'TRANSFER'
+								                and sc.direction = 'debit'
+								                and sc.s_ts = 's_vypl'
+										)
+						) as s_vypl,
+						trd.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', trd.operation_name,
+								'amount', trd.trans_amount
+							)
+							order by trd.operation_name
+						) as debit_included_json
+					from trans_raw_debit trd
+					group by trd.id
+				),
+				not_included_trans_credit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						at2.mnemonics,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.credit_account_id = a.id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and ot.code not in (select operation_name from trans_raw_credit)
+						and at2.mnemonics not in (select mnemonics from trans_raw_credit)
+					group by s.id, ot.code, at2.mnemonics
+				),
+				not_included_trans_credit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'mnemonics', nit.mnemonics,
+								'amount', nit.trans_amount
+							)
+							order by
+								nit.mnemonics
+						) as credit_not_included_json
+					from not_included_trans_credit nit
+					group by nit.id
+				),
+				not_included_trans_debit as (
+					select
+						s.id,
+						ot.code as operation_name,
+						sum(t.value) as trans_amount
+					from back_office.operation o
+					join back_office.transaction t on o.id = t.operation_id 
+					join back_office.account a on t.debit_account_id = a.id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.operation_type ot on ot.id = o.operation_type_id
+					where s.id = p_sharer_id
+						and t.effective_date = p_calc_date
+						and not exists (
+							select 1
+							from trans_raw_debit trd
+							where trd.operation_name = ot.code
+						)
+					group by s.id, ot.code
+				),
+				not_included_trans_debit_json as (
+					select
+						nit.id,
+						jsonb_agg(
+							jsonb_build_object(
+								'operation_name', nit.operation_name,
+								'amount', nit.trans_amount
+							)
+							order by nit.operation_name
+						) as debit_not_included_json
+					from not_included_trans_debit nit
+					group by nit.id
+				),
+				calc_params as (
+					select
+						coalesce(tcc.s_vznos, 0) as s_vznos,
+						coalesce(tcc.s_finrez, 0) as s_finrez,
+						coalesce(tcc.s_vosp, 0) as s_vosp,
+						coalesce(tcd.s_vypl, 0) as s_vypl
+					from base b
+					left join trans_calc_credit tcc on tcc.id = b.id
+					left join trans_calc_debit tcd on tcd.id = b.id
+				),
+				coeff_params as (
+					select
+						b.id,
+						1::numeric as k1,
+						1::numeric as k2/*,
+						case
+							when t.sharer_id is null
+                    		then jsonb_build_object('code', 'REDEMPTION_COEFF_NOT_FOUND')
+                    		else t.details_json 
+                    	end as details_json*/
+					from base b
+					/*left join coeff_prepare tcc on tcc.id = b.id
+					left join lateral (
+						select
+							grc.sharer_id,
+							grc.k1,
+							grc.k2,
+							grc.details_json
+						from actuary.get_redemption_coeff(
+							b.id, '{}'::integer[], 'PDS', p_calc_date, b.who, 
+							tcc.is_onetime_or_add_contribution, null
+						) grc
+						where grc.sharer_id = b.id
+					) t on true*/
+				),
+				credit_json_calc as (
+		            select
+		                coalesce(
+		                    (
+		                        select jsonb_agg(
+		                            jsonb_set(
+		                                j.elem,
+		                                '{amount}',
+		                                to_jsonb(
+		                                    (j.elem->>'amount')::numeric *
+		                                    case j.elem->>'s_ts'
+		                                        when 's_vznos' then cp.k1
+		                                        when 's_finrez' then cp.k2
+		                                        when 's_vosp' then cp.k2
+		                                        else 1
+		                                    end
+		                                )
+		                            )
+		                            order by j.ord
+		                        )
+		                        from jsonb_array_elements(
+		                            coalesce(tcc.credit_included_json, '[]'::jsonb)
+		                        ) with ordinality as j(elem, ord)
+		                    ),
+		                    '[]'::jsonb
+		                ) as credit_included_json
+		            from base b
+		            left join trans_calc_credit tcc on tcc.id = b.id
+		            cross join coeff_params cp
+		        ),
+				calc_vykup as (
+					select
+						greatest(0,
+							cp1.k1 * coalesce(cp.s_vznos, 0) +
+							cp1.k2 * (coalesce(cp.s_finrez, 0) + coalesce(cp.s_vosp, 0)) -
+							coalesce(cp.s_vypl, 0)
+						) as s_vykup
+					from calc_params cp
+					cross join coeff_params cp1
+				)
+				select
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cv.s_vykup, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vznos, v_service_type) r
+						)
+					, 0)::numeric,
+					null::numeric as s_dd,
+					null::numeric as s_mgd,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vosp, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_vypl, v_service_type) r
+						)
+					, 0)::numeric,
+					null::numeric as s_perevod,
+					coalesce((
+						select r.pension
+						from actuary.round_calc_res(v_round_type, cp.s_finrez, v_service_type) r
+						)
+					, 0)::numeric,
+					coalesce(cp1.k1, 0)::numeric,
+					coalesce(cp1.k2, 0)::numeric,
+					null::numeric as k3,
+					null::numeric as k4,
+					null::numeric as kf,
+					null::numeric as d,
+					jsonb_build_object(
+						'credit_included',
+		                coalesce(cjc.credit_included_json, '[]'::jsonb),
+						'credit_not_included',
+						coalesce(nitcj.credit_not_included_json, '[]'::jsonb),
+						
+						'debit_included',
+						coalesce(tcd.debit_included_json, '[]'::jsonb),
+						'debit_not_included',
+						coalesce(nitdj.debit_not_included_json, '[]'::jsonb)/*,
+						'exception',
+						jsonb_build_object(
+							'error'--, cp1.details_json
+						)	*/
+					)::jsonb as details_json
+				from calc_params cp
+				cross join coeff_params cp1
+				cross join calc_vykup cv
+				cross join credit_json_calc cjc
+				left join trans_calc_credit tcc on true
+				left join trans_calc_debit tcd on true
+				left join not_included_trans_credit_json nitcj on true
+				left join not_included_trans_debit_json nitdj on true;
+		
+		end if;
+	
+		--Особая жизненная ситуация.
+		if p_calc_type = 'LIFE_SITUATION' and v_service_type = 'PDS' then
+			return query
+				with recursive application_data as (
+					select
+						s.id as sharer_id,
+						app.s_vykup
+					from ourpension.sharer s
+					left join lateral (
+						select distinct on (atc.sharer_id)
+							atc.sharer_id,
+							atc.payment_sum as s_vykup
+						from ourpension.application_termination_contract atc
+						where atc.id = p_application_termination_contract_id
+						order by atc.sharer_id, atc."date" desc, atc."version" desc
+					) app on true
+					where s.id = p_sharer_id
+				),
+				balance_raw as materialized (
+					select
+						a.owner_sharer_id as id,
+						at2.mnemonics,
+						coalesce(sum(b.total_credit - b.total_debit), 0) as balance_amount
+					from back_office.balance b
+					join back_office.account a on b.account_id = a.id
+					left join back_office.account_type at2 on at2.id = a.account_type_id
+					where a.owner_sharer_id = p_sharer_id
+						and b.start_date <= p_calc_date
+						and b.end_date >= p_calc_date
+						and at2.mnemonics in ('ПДС СВ','ПДС СВ_Р','ПДС ЕВ','ПДС СОФ',
+											'ПДС СВ ИД','ПДС СВ_Р ИД','ПДС ЕВ ИД','ПДС СОФ ИД')
+					group by a.owner_sharer_id, at2.mnemonics
+				),
+				balance_calc as (
+					select
+						sum(br.balance_amount) as s_ost,
+						br.id,
+						jsonb_object_agg(br.mnemonics, br.balance_amount) as mnemonics_json
+					from balance_raw br
+					group by br.id
+				),
+				s_from_contract as (
+					select
+						ad.sharer_id,
+						least(
+							coalesce(ad.s_vykup, bc.s_ost, 0),
+							coalesce(bc.s_ost, 0)
+						) as s_vykup
+					from application_data ad
+					left join balance_calc bc on bc.id = ad.sharer_id
+				),
+				mnemonics_ordered as (
+					select
+						br.id,
+						br.mnemonics,
+						br.balance_amount,
+						row_number() over (
+							order by
+								case br.mnemonics
+								--дополнительные стимулирующие взносы
+									when 'ПДС СОФ' then 1
+								--результат размещения дополнительных стимулирующих взносов
+									when 'ПДС СОФ ИД' then 3
+								--единовременный взнос
+									when 'ПДС ЕВ' then 5
+								--результат размещения единовременного взноса
+									when 'ПДС ЕВ ИД' then 7
+								--сберегательные взносы физического лица
+									when 'ПДС СВ' then 9
+								--результат размещения сберегательных взносов физического лица
+									when 'ПДС СВ ИД' then 11
+								--сберегательные взносы работодателя
+									when 'ПДС СВ_Р' then 13
+								--результат размещения сберегательных взносов работодателя
+									when 'ПДС СВ_Р ИД' then 15
+									else 999
+								end
+							) as rn
+					from balance_raw br
+					where br.balance_amount > 0
+				),
+				mnemonics_prior as (
+					select
+						mo.id,
+						mo.mnemonics,
+						mo.balance_amount,
+						mo.rn,
+						least(mo.balance_amount, sfc.s_vykup) as taken,
+						greatest(sfc.s_vykup - mo.balance_amount, 0) as remaining,
+						jsonb_build_object(mo.mnemonics, least(mo.balance_amount, sfc.s_vykup)) as vykup_detail_json,
+						jsonb_build_object(
+							mo.mnemonics, 
+							mo.balance_amount - least(mo.balance_amount, sfc.s_vykup)
+						) as remainder_json 
+					from mnemonics_ordered mo
+					cross join s_from_contract sfc
+					where mo.rn = 1
+					
+					union all
+					
+					select
+						mo.id,
+						mo.mnemonics,
+						mo.balance_amount,
+						mo.rn,
+						least(mo.balance_amount, mp.remaining) as taken,
+						greatest(mp.remaining - mo.balance_amount, 0) as remaining,
+						mp.vykup_detail_json || jsonb_build_object(
+							mo.mnemonics, least(mo.balance_amount, mp.remaining)
+						) as vykup_detail_json,
+						mp.remainder_json || jsonb_build_object(
+							mo.mnemonics,
+							mo.balance_amount - least(mo.balance_amount, mp.remaining)
+						) as remainder_json
+					from mnemonics_ordered mo
+					join mnemonics_prior mp on mo.rn = mp.rn + 1
+					where mp.remaining > 0
+				),
+				mnemonics_prior_final as (
+					select distinct on (mp.id)
+						mp.id,
+						mp.vykup_detail_json,
+						mp.remainder_json
+					from mnemonics_prior mp
+					order by mp.id, mp.rn desc
+				),
+				mnemonincs_not_touched as (
+					select
+						mo.id,
+						jsonb_object_agg(mo.mnemonics, mo.balance_amount) as not_touched_json
+					from mnemonics_ordered mo
+					where not exists (
+						select 1 from mnemonics_prior mp
+						where mp.mnemonics = mo.mnemonics
+					)
+					group by mo.id
+				),
+				not_included_balance as (
+					select
+						s.id,
+						at2.mnemonics,
+						sum(b.total_credit - b.total_debit) as balance_amount
+					from back_office.balance b
+					join back_office.account a on b.account_id = a.id
+					join ourpension.sharer s on s.id = a.owner_sharer_id
+					join back_office.account_type at2 on at2.id = a.account_type_id
+					where s.id = p_sharer_id
+						and b.start_date <= p_calc_date
+						and b.end_date >= p_calc_date
+						and at2.mnemonics not in (select br.mnemonics from balance_raw br)
+					group by s.id, at2.mnemonics
+				),
+				not_included_balance_json as (
+					select
+						nib.id,
+						jsonb_object_agg(nib.mnemonics, nib.balance_amount) as mnemonics_not_included_json
+					from not_included_balance nib
+					group by nib.id
+				)
+				select
+					coalesce(
+						(
+							select r.pension
+							from actuary.round_calc_res('CALC_REDEMPTION_SUM', sfc.s_vykup, 'PDS') r
+						), 
+						0
+					)::numeric as s_vykup,
+					coalesce(bc.s_ost, 0) as s_vznos,
+					null::numeric as s_dd,
+					null::numeric as s_mgd,
+					null::numeric as s_vosp,
+					null::numeric as s_vypl,
+					null::numeric as s_perevod,
+					null::numeric as s_finrez,
+					null::numeric as k1,
+					null::numeric as k2,
+					null::numeric as k3,
+					null::numeric as k4,
+					null::numeric as kf,
+					null::numeric as d,
+					jsonb_build_object(
+						'mnemonics', case
+							when coalesce(sfc.s_vykup, 0) < coalesce(bc.s_ost, 0)
+								then coalesce(mpf.vykup_detail_json, '{}'::jsonb)
+							else coalesce(bc.mnemonics_json, '{}'::jsonb)
+						end,
+						'mnemonics_remainder', case
+							when coalesce(sfc.s_vykup, 0) < coalesce(bc.s_ost, 0)
+								then coalesce(mpf.remainder_json, '{}'::jsonb)
+							else '{}'::jsonb
+						end,
+						'mnemonics_not_included', case
+							when coalesce(sfc.s_vykup, 0) < coalesce(bc.s_ost, 0)
+								then coalesce(mnt.not_touched_json, '{}'::jsonb)
+							else '{}'::jsonb
+						end,
+						'mnemonics_not_included', coalesce(nibj.mnemonics_not_included_json, '{}'::jsonb)
+					) as details_json
+				from balance_calc bc
+				join s_from_contract sfc on sfc.sharer_id = bc.id
+				left join mnemonics_prior_final mpf on mpf.id = bc.id
+				left join mnemonincs_not_touched mnt on mnt.id = bc.id
+				left join not_included_balance_json nibj on true;
+			
+		end if;
+	
+		--Нестандартный договор
+		if v_is_nonstandard = true and p_individual_id is null and v_service_type = 'NPO' then
+			return query
+				select
+					0::numeric as s_vykup,
+					0::numeric as s_vznos,
+					0::numeric as s_dd,
+					0::numeric as s_mgd,
+					0::numeric as s_vosp,
+					0::numeric as s_vypl,
+					0::numeric as s_perevod,
+					0::numeric as s_finrez,
+					0::numeric as k1,
+					0::numeric as k2,
+					0::numeric as k3,
+					0::numeric as k4,
+					0::numeric as kf,
+					0::numeric as d,
+					null::jsonb as details_json
+				from ourpension.sharer s
+				join ourpension.contract c on c.id = s.contract_id
+				where s.id = p_sharer_id;
+			
+		end if;
+	
+		exception when others then
+			raise exception 'ERROR: %', sqlerrm;
+		
+	END;
+$function$
+;
