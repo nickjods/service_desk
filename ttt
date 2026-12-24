@@ -1,13 +1,13 @@
-,case
-when [scheme].[investment_horizon_period] = 1 and month(@endDate) < 12 then cast(concat(cast(year(@endDate) as varChar), '-12-31') as date)
-when [scheme].[investment_horizon_period] = 1 and month(@endDate) = 12 then cast(concat(cast(year(@endDate) + 1 as varChar), '-12-31') as date)
-when [scheme].[investment_horizon_period] <> 1 then cast(concat(cast(
-                                                                                                                                            year(
-                                                                                                                                                     dateAdd(year
-                                                                                                                                                                             ,[scheme].[investment_horizon_period] - 1
-                                                                                                                                                                             ,[sharerEffective].[VALUE_DATE])
-                                                                                                                                                     ) as varChar
-                                                                                                                                             )
-                                                                                                                                 , '-12-31'
-                                                                                                                                 ) as date)
-end as [date_investment_horizont] --Дата начала очередного периода гарантийного восполнения
+case
+    when ps.period_investment_horizont = 1
+    then make_date(
+        extract(year from p_end_date + interval '1 month')::integer,
+        12, 31
+    )
+    when ps.period_investment_horizont <> 1
+    then make_date(
+        extract(year from sb.effective_date)::integer
+        + ps.period_investment_horizont::integer - 1,
+        12, 31
+    )
+end as date_investment_horizont,
