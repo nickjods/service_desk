@@ -1,9 +1,3 @@
-				-- выйти на такой запрос для ПП
-				al.period_date	--период за который выплачена пенсия		
-			left join back_office.payment p on p.operation_id = o.id
-            left join back_office.accrual_detail ad on ad.id = p.accrual_pension_id
-            left join back_office.accrual_list al on al.id = ad.accrual_list_id
-			
 			return query
 		    with recursive base as (
 		        select
@@ -126,7 +120,6 @@
 		            o.payment_return_id,
 		            ot.code as operation_name,
 		            at2.mnemonics,
-		            --al.period_date,
 		            t.effective_date,
 		            t.value::numeric as trans_amount,
 		            'debit'::text as direction
@@ -135,9 +128,6 @@
 		        join back_office.operation_type ot on ot.id = o.operation_type_id
 		        join back_office.account a on a.id = t.debit_account_id
 		        join back_office.account_type at2 on at2.id = a.account_type_id
-		        /*left join back_office.payment p on p.id = o.payment_register_id
-		                    left join back_office.accrual_detail ad on ad.id = p.accrual_pension_id
-		                    left join back_office.accrual_list al on al.id = ad.accrual_list_id*/
 		        join ourpension.sharer s
 		            on (
 		                s.id = a.owner_sharer_id
@@ -175,7 +165,7 @@
 		        join base b on b.id = t.id
 		        left join last_operation_before_close loc on true
 		    ),
-		    pereplat_payments as materialized (
+		    pereplat_payment_base as materialized (
 		        select
 		            t.id,
 		            t.transaction_id,
@@ -242,13 +232,65 @@
 		            limit 1
 		        ) pm on true
 		        where dp.death_month_end_exclusive is not null
-		          and t.effective_date >= dp.death_month_end_exclusive
 		          and (
 		              ad.owner_sharer_id = b.id
 		              or ac.owner_sharer_id = b.id
 		              or ad.owner_individual_id = b.individual_id
 		          )
 		          and t.operation_name <> 'TRANSFER_TO_INSURED_FUND_RESERVE'
+		    ),
+		    -- ПП. На одну операцию может приходиться несколько строк payment.
+		    -- Присоединяем периоды только к отобранным операциям, сохраняя суммы проводок.
+		    pereplat_periods as materialized (
+		        select
+		            po.operation_id,
+		            array_agg(distinct al.period_date::date order by al.period_date::date)
+		                filter (where al.period_date is not null) as period_dates,
+		            bool_and(al.period_date::date between dp.death_month_end_exclusive and p_calc_date)
+		                as all_in_period,
+		            bool_or(al.period_date::date between dp.death_month_end_exclusive and p_calc_date)
+		                as any_in_period
+		        from (select distinct operation_id from pereplat_payment_base) po
+		        cross join death_period dp
+		        left join back_office.payment p on p.operation_id = po.operation_id
+		        left join back_office.accrual_detail ad on ad.id = p.accrual_pension_id
+		        left join back_office.accrual_list al on al.id = ad.accrual_list_id
+		        group by po.operation_id
+		    ),
+		    -- Период берём из начисления. Если его нет, сохраняем расчёт по дате проводки.
+		    -- Дату фактической выплаты сверху ограничивает trans_source.
+		    pereplat_period_check as materialized (
+		        select
+		            pb.*,
+		            pp.period_dates,
+		            case
+		                when pp.period_dates is null
+		                    then pb.effective_date::date between dp.death_month_end_exclusive and p_calc_date
+		                when pp.all_in_period then true
+		                when pp.any_in_period then null::boolean
+		                else false
+		            end as in_period
+		        from pereplat_payment_base pb
+		        join pereplat_periods pp on pp.operation_id = pb.operation_id
+		        cross join death_period dp
+		    ),
+		    pereplat_payments as materialized (
+		        select pc.*
+		        from pereplat_period_check pc
+		        where pc.in_period
+		    ),
+		    -- При смешанных периодах нет разбивки суммы по месяцам. Не включаем её целиком.
+		    pereplat_mixed_periods as (
+		        select coalesce(jsonb_agg(jsonb_build_object(
+		            'operation_id', pc.operation_id,
+		            'transaction_id', pc.transaction_id,
+		            'effective_date', pc.effective_date,
+		            'period_dates', pc.period_dates,
+		            'amount', pc.trans_amount,
+		            'reason', 'MIXED_ACCRUAL_PERIODS'
+		        ) order by pc.transaction_id), '[]'::jsonb) as excluded
+		        from pereplat_period_check pc
+		        where pc.in_period is null
 		    ),
 		    pereplat_refunds as materialized (
 		        select distinct on (rt.id, rt.transaction_id)
@@ -280,7 +322,9 @@
 		                 op.effective_date, op.operation_id, op.transaction_id
 		    ),
 		    pereplat_candidates as materialized (
-		        select pp.*, 'debit'::text as direction
+		        select pp.id, pp.transaction_id, pp.operation_id, pp.operation_name, pp.mnemonics,
+		               pp.effective_date, pp.trans_amount, pp.pereplat_source, pp.pereplat_mnemonics_side,
+		               'debit'::text as direction
 		        from pereplat_payments pp
 		        union all
 		        select r.id, r.transaction_id, r.operation_id, r.operation_name, r.mnemonics,
@@ -1383,6 +1427,15 @@
 		                    'pereplat_source', t.pereplat_source,
 		                    'mnemonics_account_side', t.pereplat_mnemonics_side,
 		                    'effective_date', t.effective_date,
+		                    'period_date', case when cardinality(pp.period_dates) = 1 then pp.period_dates[1] end,
+		                    'period_dates', coalesce(pp.period_dates, '{}'::date[]),
+		                    'period_source', case when pp.period_dates is null then 'effective_date'
+		                                          else 'accrual_list.period_date' end,
+		                    'period_date_used', case
+		                        when pp.period_dates is null
+		                            then coalesce(r.original_effective_date, t.effective_date)::date
+		                        when cardinality(pp.period_dates) = 1 then pp.period_dates[1]
+		                    end,
 		                    'direction', t.direction,
 		                    'amount', t.trans_amount,
 		                    'signed_amount', t.signed_amount
@@ -1401,6 +1454,8 @@
 		            coalesce(sum(t.signed_amount), 0)::numeric as total_pereplat
 		        from trans_amounts t
 		        left join pereplat_refunds r on r.id = t.id and r.transaction_id = t.transaction_id
+		        -- Для возврата показываем период исходной пенсии.
+		        left join pereplat_periods pp on pp.operation_id = coalesce(r.original_operation_id, t.operation_id)
 		        where t.s_ts = 's_pereplat'
 		    ),
 		    pension_overpayment as (
@@ -1412,9 +1467,11 @@
 		            od.transaction_count,
 		            (od.transaction_count > 0) as overpayment_found,
 		            od.details as transaction_details,
+		            mix.excluded as excluded_mixed_periods,
 		            od.gross_amount, od.refund_amount, od.refund_count
 		        from inheritance_decision idec
 		        cross join overpayment_details od
+		        cross join pereplat_mixed_periods mix
 		    ),
 		    ost_pre_calc as (
 		        select
@@ -1940,6 +1997,7 @@
 		                'period_from', pov.period_from,
 		                'period_until', pov.period_until,
 		                'transactions', pov.transaction_details,
+		                'excluded_mixed_periods', pov.excluded_mixed_periods,
 		                'gross_amount', pov.gross_amount,
 		                'refund_amount', pov.refund_amount,
 		                'refund_count', pov.refund_count,
@@ -1947,7 +2005,7 @@
 		                'mapping_source',
 		                    'settings_for_redemption_calculation: NPO / FULL / s_pereplat',
 		                'period_rule',
-		                    'effective_date >= first day of month after death; match either actual account side to debit settings mnemonics',
+		                    'coalesce(accrual_list.period_date, effective_date) between first day of month after death and p_calc_date, posted through p_calc_date',
 		                'sign_rule',
 		                    'debit + / credit -',
 		                'included_in_s_vykup', false,
