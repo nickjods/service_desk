@@ -1,3 +1,19 @@
+WITH RECURSIVE
+roots (ord, schema_key, table_key, cols) AS (
+    VALUES
+        (1, 'pg_temp', 'account_list', ARRAY['account_id','sharer_id']),
+        (2, 'pg_temp', 'period', ARRAY['start_date','end_date']),
+        (3, 'back_office', 'operation', ARRAY['operation_type_id','id']),
+        (4, 'back_office', 'transaction',
+         ARRAY['effective_date','operation_id','debit_account_id','credit_account_id'])
+),
+objects (ord, relid) AS (
+    SELECT r.ord, c.oid
+    FROM roots r
+    LEFT JOIN pg_catalog.pg_namespace n
+      ON n.oid = CASE WHEN r.schema_key = 'pg_temp'
+                      THEN pg_catalog.pg_my_temp_schema()
+                      ELSE pg_catalog.to_regnamespace(r.schema_key)::oid END
     LEFT JOIN pg_catalog.pg_class c
       ON c.relnamespace = n.oid AND c.relname = r.table_key::name
     UNION
