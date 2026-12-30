@@ -1,19 +1,28 @@
 SELECT
-    s.schemaname,
-    s.relname,
-    s.last_vacuum,
-    s.last_autovacuum,
-    GREATEST(s.last_vacuum, s.last_autovacuum) AS last_vacuum_total,
-    s.vacuum_count,
-    s.autovacuum_count,
-    s.last_analyze,
-    s.last_autoanalyze,
-    s.n_live_tup,
-    s.n_dead_tup,
-    ROUND(
-        100.0 * s.n_dead_tup /
-        NULLIF(s.n_live_tup + s.n_dead_tup, 0), 2
-    ) AS dead_percent
-FROM pg_partition_tree('back_office.transaction') p
-JOIN pg_stat_all_tables s ON s.relid = p.relid
-ORDER BY last_vacuum_total DESC NULLS LAST;
+    c.oid::regclass AS table_name,
+    c.relkind,
+    c.reltuples::bigint,
+    c.relpages,
+    st.last_vacuum,
+    st.last_autovacuum,
+    st.last_analyze,
+    st.last_autoanalyze,
+    st.vacuum_count,
+    st.autovacuum_count,
+    st.analyze_count,
+    st.autoanalyze_count,
+    has_table_privilege(c.oid, 'SELECT') AS can_select,
+    row_security_active(c.oid) AS rls_active,
+    (
+        SELECT count(*)
+        FROM pg_stats s
+        WHERE s.schemaname = n.nspname
+          AND s.tablename = c.relname
+          AND s.inherited
+    ) AS inherited_stats_count
+FROM pg_class c
+JOIN pg_namespace n
+    ON n.oid = c.relnamespace
+LEFT JOIN pg_stat_all_tables st
+    ON st.relid = c.oid
+WHERE c.oid = 'back_office.transaction'::regclass;
